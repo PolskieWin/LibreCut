@@ -1,20 +1,25 @@
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+precision highp float;
 
 in vec2 vUv;
 in vec2 vNormUv;
 out vec4 fragColor;
 
 uniform samplerExternalOES uTexture;
-uniform vec4 uGrade0; // brightness, contrast, saturation, exposure
-uniform vec4 uGrade1; // sharpen, highlights, shadows, temperature
-uniform vec4 uGrade2; // tint, vignette, grain, fade
-uniform vec4 uEffect; // type, intensity, timeSec, opacity
-uniform vec4 uMask0;  // shape, centerX, centerY, sizeX
-uniform vec4 uMask1;  // sizeY, rotationRad, feather, invert
-uniform vec4 uChroma; // enabled, similarity, smoothness, spill
-uniform vec4 uKeyRgb; // r, g, b, blendMode
+uniform sampler2D uMatteTex;
+uniform float uUseMatte;
+uniform mat4 uTexMatrix;
+uniform float uViewportAspect;
+
+uniform vec4 uGrade0;    // brightness, contrast, saturation, exposure
+uniform vec4 uGrade1;    // sharpen, highlights, shadows, temperature
+uniform vec4 uGrade2;    // tint, vignette, grain, fade
+uniform vec4 uEffect;    // type, intensity, timeSec, opacity
+uniform vec4 uMask0;     // shape, centerX, centerY, sizeX
+uniform vec4 uMask1;     // sizeY, rotationRad, feather, invert
+uniform vec4 uChroma;    // enabled, similarity, smoothness, spill
+uniform vec4 uKeyRgb;    // r, g, b, blendMode
 uniform vec2 uLutParams; // lutIndex, lutIntensity
 
 float luma(vec3 c) {
@@ -27,6 +32,11 @@ float hash21(vec2 uv) {
     return fract(uv.x * uv.y);
 }
 
+vec2 toTexUv(vec2 normUv) {
+    vec2 safe = clamp(normUv, vec2(0.001), vec2(0.999));
+    return (uTexMatrix * vec4(safe, 0.0, 1.0)).xy;
+}
+
 vec3 sCurve(vec3 x, float amt) {
     vec3 s = x * x * (3.0 - 2.0 * x);
     return mix(x, s, amt);
@@ -36,30 +46,30 @@ vec3 applyBuiltinLut(vec3 c, int id, float intensity) {
     if (id <= 0 || intensity <= 0.001) return c;
     float y = luma(c);
     vec3 o = c;
-    if (id == 1) { // cinema_warm
+    if (id == 1) {
         o = sCurve(vec3(c.r * 1.05 + 0.015, c.g * 1.01, c.b * 0.90), 0.35);
-    } else if (id == 2) { // teal_orange
+    } else if (id == 2) {
         float sh = 1.0 - y;
         o = sCurve(vec3(c.r + y * 0.08 - sh * 0.06, c.g + sh * 0.02, c.b + sh * 0.11 - y * 0.08), 0.45);
-    } else if (id == 3) { // nordic_cold
+    } else if (id == 3) {
         o = sCurve(mix(vec3(y), c, 0.82) + vec3(-0.02, 0.01, 0.06), 0.25);
-    } else if (id == 4) { // kodak_gold
+    } else if (id == 4) {
         o = sCurve(vec3(c.r * 1.07 + 0.02, c.g * 1.03 + 0.01, c.b * 0.88 + 0.02), 0.30);
-    } else if (id == 5) { // matte_fade
+    } else if (id == 5) {
         o = vec3(0.07) + c * vec3(0.88, 0.87, 0.89);
-    } else if (id == 6) { // noir_bw
+    } else if (id == 6) {
         o = vec3(sCurve(vec3(y), 0.55));
-    } else if (id == 7) { // contrast_bw
+    } else if (id == 7) {
         o = vec3(sCurve(vec3(y), 0.90));
-    } else if (id == 8) { // bleach_bypass
+    } else if (id == 8) {
         o = sCurve(mix(vec3(y), c, 0.45), 0.75);
-    } else if (id == 9) { // golden_hour
+    } else if (id == 9) {
         o = vec3(c.r * 1.12 + 0.03, c.g * 1.02 + 0.01, c.b * 0.82);
-    } else if (id == 10) { // cyber_dusk
+    } else if (id == 10) {
         o = sCurve(vec3(c.r * 1.04 + (1.0 - y) * 0.05, c.g * 0.92, c.b * 1.10 + y * 0.04), 0.45);
-    } else if (id == 11) { // pastel_soft
+    } else if (id == 11) {
         o = vec3(0.05, 0.05, 0.06) + mix(vec3(y), c, 0.78) * 0.93;
-    } else if (id == 12) { // fuji_vivid
+    } else if (id == 12) {
         o = sCurve(mix(vec3(y), c, 1.28), 0.35);
     }
     return mix(c, clamp(o, 0.0, 1.0), clamp(intensity, 0.0, 1.0));
@@ -81,14 +91,17 @@ vec3 applyGrading(vec3 c, vec2 normUv) {
     c = mix(c, c * 0.85 + vec3(0.09), clamp(uGrade2.w, 0.0, 1.0));
     float d = distance(normUv, vec2(0.5));
     c *= 1.0 - smoothstep(0.35, 0.82, d) * clamp(uGrade2.y, 0.0, 1.0) * 0.75;
-    c += vec3((hash21(normUv * 512.0 + uEffect.z) - 0.5) * uGrade2.z * 0.12);
+    float tWrap = mod(uEffect.z, 17.0);
+    c += vec3((hash21(normUv * 320.0 + tWrap) - 0.5) * uGrade2.z * 0.12);
     return clamp(c, 0.0, 1.0);
 }
 
 float computeMask(vec2 normUv) {
     int shape = int(uMask0.x + 0.5);
     if (shape == 0) return 1.0;
+    float aspect = max(uViewportAspect, 0.25);
     vec2 rel = normUv - uMask0.yz;
+    rel.x *= aspect;
     float cs = cos(-uMask1.y);
     float sn = sin(-uMask1.y);
     rel = vec2(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);
@@ -109,48 +122,64 @@ float computeMask(vec2 normUv) {
 }
 
 void main() {
-    vec2 uv = clamp(vUv, 0.0, 1.0);
-    vec2 normUv = clamp(vNormUv, 0.0, 1.0);
+    vec2 normUv = clamp(vNormUv, 0.001, 0.999);
     int eff = int(uEffect.x + 0.5);
     float inten = clamp(uEffect.y, 0.0, 1.0);
-    float t = uEffect.z;
+    float t = mod(uEffect.z, 60.0);
 
+    // Apply all spatial effects in display-oriented normUv BEFORE uTexMatrix transform
+    vec2 sampleNorm = normUv;
     if (eff == 5 && inten > 0.001) {
-        uv += vec2(sin(t * 45.0), cos(t * 39.0)) * 0.018 * inten;
+        sampleNorm += vec2(sin(t * 45.0), cos(t * 39.0)) * 0.018 * inten;
     } else if (eff == 6 && inten > 0.001) {
         float z = 1.0 + sin(t * 8.0) * 0.08 * inten;
-        uv = (uv - 0.5) / z + 0.5;
+        sampleNorm = (sampleNorm - 0.5) / z + 0.5;
     } else if (eff == 1 && inten > 0.001) {
         float bar = floor(normUv.y * 28.0);
-        uv.x = fract(uv.x + (hash21(vec2(bar, floor(t * 18.0))) - 0.5) * 0.08 * inten);
+        sampleNorm.x = fract(sampleNorm.x + (hash21(vec2(bar, floor(t * 18.0))) - 0.5) * 0.08 * inten);
     }
 
-    vec4 src = texture(uTexture, clamp(uv, 0.0, 1.0));
+    vec4 src = texture(uTexture, toTexUv(sampleNorm));
     vec3 col = src.rgb;
+    float alpha = src.a * uEffect.w;
 
-    // Unsharp-mask sharpen from uGrade1.x
+    // Chroma key BEFORE color grading so LUTs/exposure do not corrupt key matching
+    if (uChroma.x > 0.5) {
+        float dist = distance(col, uKeyRgb.rgb);
+        float ckA = smoothstep(uChroma.y, uChroma.y + max(uChroma.z, 0.005), dist);
+        col = mix(col, vec3(luma(col)), (1.0 - ckA) * uChroma.w);
+        alpha *= ckA;
+    }
+
+    // AI Person Cutout alpha matte
+    if (uUseMatte > 0.5) {
+        float matte = texture(uMatteTex, vec2(normUv.x, 1.0 - normUv.y)).r;
+        alpha *= smoothstep(0.18, 0.82, matte);
+    }
+
+    // Unsharp-mask sharpen in normUv space
     if (abs(uGrade1.x) > 0.01) {
-        vec2 px = vec2(0.0018, 0.0018);
+        vec2 px = vec2(0.002, 0.002);
         vec3 blur = (
-            texture(uTexture, clamp(uv + vec2(px.x, 0.0), 0.0, 1.0)).rgb +
-            texture(uTexture, clamp(uv - vec2(px.x, 0.0), 0.0, 1.0)).rgb +
-            texture(uTexture, clamp(uv + vec2(0.0, px.y), 0.0, 1.0)).rgb +
-            texture(uTexture, clamp(uv - vec2(0.0, px.y), 0.0, 1.0)).rgb
+            texture(uTexture, toTexUv(sampleNorm + vec2(px.x, 0.0))).rgb +
+            texture(uTexture, toTexUv(sampleNorm - vec2(px.x, 0.0))).rgb +
+            texture(uTexture, toTexUv(sampleNorm + vec2(0.0, px.y))).rgb +
+            texture(uTexture, toTexUv(sampleNorm - vec2(0.0, px.y))).rgb
         ) * 0.25;
         col = col + (col - blur) * (uGrade1.x * 1.4);
     }
 
     if ((eff == 2 || eff == 4) && inten > 0.001) {
         float dx = 0.012 * inten;
-        col.r = texture(uTexture, clamp(uv + vec2(dx, 0.0), 0.0, 1.0)).r;
-        col.b = texture(uTexture, clamp(uv - vec2(dx, 0.0), 0.0, 1.0)).b;
+        col.r = texture(uTexture, toTexUv(sampleNorm + vec2(dx, 0.0))).r;
+        col.b = texture(uTexture, toTexUv(sampleNorm - vec2(dx, 0.0))).b;
         if (eff == 4) col *= 0.92 + 0.08 * sin(normUv.y * 420.0);
     } else if (eff == 3 && inten > 0.001) {
         float stepUv = 0.004 * inten;
         vec3 acc = vec3(0.0);
         for (int oy = -1; oy <= 1; oy++) {
             for (int ox = -1; ox <= 1; ox++) {
-                acc += texture(uTexture, clamp(uv + vec2(float(ox), float(oy)) * stepUv, 0.0, 1.0)).rgb;
+                acc += texture(uTexture, toTexUv(sampleNorm + vec2(float(ox), float(oy)) * stepUv)).rgb;
             }
         }
         col = acc / 9.0;
@@ -164,8 +193,8 @@ void main() {
         );
         col = mix(col, sep, inten);
     } else if (eff == 9 && inten > 0.001) {
-        vec3 r = texture(uTexture, clamp(uv + vec2(0.002, 0.0), 0.0, 1.0)).rgb;
-        vec3 d = texture(uTexture, clamp(uv + vec2(0.0, 0.002), 0.0, 1.0)).rgb;
+        vec3 r = texture(uTexture, toTexUv(sampleNorm + vec2(0.002, 0.0))).rgb;
+        vec3 d = texture(uTexture, toTexUv(sampleNorm + vec2(0.0, 0.002))).rgb;
         col = mix(col, vec3((length(r - col) + length(d - col)) * 2.5), inten);
     } else if (eff == 10 && inten > 0.001) {
         float hi = smoothstep(0.65, 1.0, luma(col));
@@ -173,12 +202,6 @@ void main() {
     }
 
     col = applyGrading(col, normUv);
-    float alpha = src.a * uEffect.w * computeMask(normUv);
-    if (uChroma.x > 0.5) {
-        float dist = distance(col, uKeyRgb.rgb);
-        float ckA = smoothstep(uChroma.y, uChroma.y + max(uChroma.z, 0.005), dist);
-        col = mix(col, vec3(luma(col)), (1.0 - ckA) * uChroma.w);
-        alpha *= ckA;
-    }
+    alpha *= computeMask(normUv);
     fragColor = vec4(clamp(col, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
 }

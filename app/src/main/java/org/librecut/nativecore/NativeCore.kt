@@ -50,6 +50,13 @@ object NativeCore {
         voiceFxName: String,
     ): Boolean
 
+    external fun cleanAndNormalizeAudio(
+        pcmSamples: FloatArray,
+        channels: Int,
+        noiseReduce: Float,
+        normalizeLufs: Boolean,
+    ): Boolean
+
     fun safeCoreVersion(): String = if (isLoaded) coreVersion() else "jvm-fallback"
 
     fun safeProbeGpu(): GpuProbeReport {

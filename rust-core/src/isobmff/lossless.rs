@@ -208,16 +208,24 @@ fn write_fast_start_mp4<Q: AsRef<Path>>(
     };
     let mdat_payload_start = ftyp_box.len() as u64 + moov_placeholder.len() as u64 + mdat_header_len;
 
-    // Assign final absolute file offsets for every sample written sequentially per track.
-    let mut final_offsets: Vec<Vec<u64>> = Vec::with_capacity(tracks.len());
-    let mut cursor = mdat_payload_start;
-    for t in tracks.iter() {
-        let mut offs = Vec::with_capacity(t.samples.len());
-        for s in &t.samples {
-            offs.push(cursor);
-            cursor = cursor.saturating_add(s.size as u64);
+    // Assign final absolute file offsets using interleaved ~0.5s groups so playback doesn't seek-thrash.
+    let mut write_order: Vec<(usize, usize, u64)> = Vec::new(); // (track_i, sample_i, approx_dts_us)
+    for (ti, t) in tracks.iter().enumerate() {
+        let mut ticks = 0u64;
+        for (si, s) in t.samples.iter().enumerate() {
+            let dts_us = ticks_to_us(ticks as i64, t.meta.timescale).max(0) as u64;
+            write_order.push((ti, si, dts_us));
+            ticks = ticks.saturating_add(s.duration_ticks as u64);
         }
-        final_offsets.push(offs);
+    }
+    const INTERLEAVE_BUCKET_US: u64 = 500_000;
+    write_order.sort_by_key(|&(ti, si, dts_us)| (dts_us / INTERLEAVE_BUCKET_US, ti, si));
+
+    let mut final_offsets: Vec<Vec<u64>> = tracks.iter().map(|t| vec![0u64; t.samples.len()]).collect();
+    let mut cursor = mdat_payload_start;
+    for &(ti, si, _) in &write_order {
+        final_offsets[ti][si] = cursor;
+        cursor = cursor.saturating_add(tracks[ti].samples[si].size as u64);
     }
 
     let moov_final = build_moov(tracks, &final_offsets, mvhd_timescale, use_co64);
@@ -240,7 +248,7 @@ fn write_fast_start_mp4<Q: AsRef<Path>>(
         writer.write_all(b"mdat")?;
     }
 
-    // Open readers once and stream-copy sample payloads verbatim.
+    // Open readers once and stream-copy sample payloads verbatim in interleaved order.
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(sources.len());
     for s in sources {
         readers.push(BufReader::with_capacity(COPY_BUF_SIZE, File::open(&s.path)?));
@@ -250,21 +258,20 @@ fn write_fast_start_mp4<Q: AsRef<Path>>(
     let mut video_samples_copied = 0usize;
     let mut audio_samples_copied = 0usize;
 
-    for t in tracks.iter() {
-        for s in &t.samples {
-            let r = &mut readers[s.source_idx];
-            r.seek(SeekFrom::Start(s.file_offset))?;
-            let mut remaining = s.size as usize;
-            while remaining > 0 {
-                let to_read = remaining.min(copy_buf.len());
-                r.read_exact(&mut copy_buf[..to_read])?;
-                writer.write_all(&copy_buf[..to_read])?;
-                remaining -= to_read;
-            }
+    for &(ti, si, _) in &write_order {
+        let s = &tracks[ti].samples[si];
+        let r = &mut readers[s.source_idx];
+        r.seek(SeekFrom::Start(s.file_offset))?;
+        let mut remaining = s.size as usize;
+        while remaining > 0 {
+            let to_read = remaining.min(copy_buf.len());
+            r.read_exact(&mut copy_buf[..to_read])?;
+            writer.write_all(&copy_buf[..to_read])?;
+            remaining -= to_read;
         }
-        match t.meta.media_type {
-            TrackMediaType::Video => video_samples_copied += t.samples.len(),
-            TrackMediaType::Audio => audio_samples_copied += t.samples.len(),
+        match tracks[ti].meta.media_type {
+            TrackMediaType::Video => video_samples_copied += 1,
+            TrackMediaType::Audio => audio_samples_copied += 1,
             TrackMediaType::Other => {}
         }
     }

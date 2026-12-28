@@ -1,6 +1,10 @@
 package org.librecut.ui.theme
 
+import android.app.Activity
 import android.os.Build
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
@@ -194,6 +198,15 @@ fun LibreCutTheme(
     }
     val useAmoled = darkTheme && amoledBlack
     val colorScheme = remember(base, useAmoled) { if (useAmoled) base.toAmoledBlack() else base }
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !darkTheme
+            controller.isAppearanceLightNavigationBars = !darkTheme
+        }
+    }
 
     CompositionLocalProvider(
         LocalStudioColors provides if (darkTheme) DarkStudioColors else LightStudioColors,

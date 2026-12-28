@@ -86,26 +86,25 @@ pub fn apply_eq_3band(samples: &mut [f32], channels: usize, sample_rate: f32, lo
     if low_db.abs() < 0.05 && mid_db.abs() < 0.05 && high_db.abs() < 0.05 {
         return;
     }
-    let ch_count = channels.clamp(1, 2);
-    let mut low = Biquad::low_shelf(sample_rate, 180.0, low_db.clamp(-12.0, 12.0));
-    let mut mid = Biquad::peaking(sample_rate, 1200.0, 1.0, mid_db.clamp(-12.0, 12.0));
-    let mut high = Biquad::high_shelf(sample_rate, 4800.0, high_db.clamp(-12.0, 12.0));
-
+    let ch_count = channels.max(1);
     let frames = samples.len() / ch_count;
-    for f in 0..frames {
-        for c in 0..ch_count {
+    for c in 0..ch_count {
+        let mut low = Biquad::low_shelf(sample_rate, 180.0, low_db.clamp(-12.0, 12.0));
+        let mut mid = Biquad::peaking(sample_rate, 1200.0, 1.0, mid_db.clamp(-12.0, 12.0));
+        let mut high = Biquad::high_shelf(sample_rate, 4800.0, high_db.clamp(-12.0, 12.0));
+        for f in 0..frames {
             let i = f * ch_count + c;
             let mut s = samples[i];
-            s = low.process(c, s);
-            s = mid.process(c, s);
-            s = high.process(c, s);
+            s = low.process(0, s);
+            s = mid.process(0, s);
+            s = high.process(0, s);
             samples[i] = s.clamp(-1.5, 1.5);
         }
     }
 }
 
 pub fn apply_voice_fx(samples: &mut [f32], channels: usize, sample_rate: f32, fx: VoiceFx) {
-    let ch = channels.clamp(1, 2);
+    let ch = channels.max(1);
     match fx {
         VoiceFx::None => {}
         VoiceFx::Deep => {
@@ -143,5 +142,50 @@ pub fn apply_voice_fx(samples: &mut [f32], channels: usize, sample_rate: f32, fx
                 *s = (*s * 2.2).tanh();
             }
         }
+    }
+}
+
+/// Smooth soft-knee noise gate attenuating low-level background hiss/hum.
+pub fn apply_noise_gate(samples: &mut [f32], channels: usize, strength: f32) {
+    let s = strength.clamp(0.0, 1.0);
+    if s < 0.01 || samples.is_empty() {
+        return;
+    }
+    let ch = channels.max(1);
+    let thresh = 0.008 + s * 0.045;
+    let frames = samples.len() / ch;
+    let mut env = 0.0f32;
+    for f in 0..frames {
+        let mut peak = 0.0f32;
+        for c in 0..ch {
+            let a = samples[f * ch + c].abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        let target_gain = if peak >= thresh { 1.0 } else { (peak / thresh).powf(2.0 * (1.0 + s)) };
+        env = env * 0.92 + target_gain * 0.08;
+        for c in 0..ch {
+            samples[f * ch + c] *= env;
+        }
+    }
+}
+
+/// Approximated RMS/LUFS loudness normalizer (defaults to -14 dB target for social video).
+pub fn normalize_loudness_lufs(samples: &mut [f32], target_db: f32) {
+    if samples.is_empty() {
+        return;
+    }
+    let sum_sq: f64 = samples.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    if rms < 1e-5 {
+        return;
+    }
+    let current_db = 20.0 * rms.log10();
+    let gain_db = (target_db as f64 - current_db).clamp(-18.0, 18.0);
+    let gain = 10.0f64.powf(gain_db / 20.0) as f32;
+    for x in samples.iter_mut() {
+        let v = *x * gain;
+        *x = if v.abs() <= 0.92 { v } else { v.signum() * (0.92 + 0.08 * ((v.abs() - 0.92) * 3.0).tanh()) };
     }
 }

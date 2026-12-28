@@ -392,6 +392,10 @@ pub struct AudioConfig {
     pub eq_high_db: f32,
     pub voice_fx: VoiceFx,
     pub beat_markers_us: Vec<i64>,
+    #[serde(default)]
+    pub noise_reduce: f32,
+    #[serde(default)]
+    pub normalize_lufs: bool,
 }
 
 impl Default for AudioConfig {
@@ -406,7 +410,57 @@ impl Default for AudioConfig {
             eq_high_db: 0.0,
             voice_fx: VoiceFx::None,
             beat_markers_us: Vec::new(),
+            noise_reduce: 0.0,
+            normalize_lufs: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipAnimation {
+    #[serde(default = "default_none")]
+    pub in_type: String,
+    #[serde(default = "default_anim_dur")]
+    pub in_duration_us: i64,
+    #[serde(default = "default_none")]
+    pub out_type: String,
+    #[serde(default = "default_anim_dur")]
+    pub out_duration_us: i64,
+    #[serde(default = "default_none")]
+    pub combo_type: String,
+}
+
+fn default_none() -> String {
+    "none".to_string()
+}
+
+fn default_anim_dur() -> i64 {
+    450_000
+}
+
+fn default_width() -> u32 {
+    1080
+}
+
+fn default_height() -> u32 {
+    1920
+}
+
+impl Default for ClipAnimation {
+    fn default() -> Self {
+        Self {
+            in_type: default_none(),
+            in_duration_us: default_anim_dur(),
+            out_type: default_none(),
+            out_duration_us: default_anim_dur(),
+            combo_type: default_none(),
+        }
+    }
+}
+
+impl ClipAnimation {
+    pub fn is_active(&self) -> bool {
+        self.in_type != "none" || self.out_type != "none" || self.combo_type != "none"
     }
 }
 
@@ -495,8 +549,18 @@ pub struct Clip {
     pub source_in_us: i64,
     pub source_out_us: i64,
     pub source_duration_us: i64,
+    #[serde(default = "default_width")]
+    pub source_width: u32,
+    #[serde(default = "default_height")]
+    pub source_height: u32,
+    #[serde(default)]
+    pub rotation_deg: i32,
     pub reversed: bool,
     pub is_freeze_frame: bool,
+    #[serde(default)]
+    pub ai_cutout_enabled: bool,
+    #[serde(default)]
+    pub animation: ClipAnimation,
     pub transform: Transform,
     pub color_grading: ColorGrading,
     pub effect: VideoEffect,

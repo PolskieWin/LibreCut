@@ -9,7 +9,7 @@ use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
-use crate::audio::dsp::{apply_eq_3band, apply_voice_fx};
+use crate::audio::dsp::{apply_eq_3band, apply_noise_gate, apply_voice_fx, normalize_loudness_lufs};
 use crate::audio::waveform::{compute_waveform_peaks, detect_beats_us};
 use crate::color::lut::builtin_lut_list;
 use crate::isobmff::index::{parse_media_index, MediaFileIndex};
@@ -41,14 +41,18 @@ fn json_err(msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
 
+fn clear_pending_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn guard_json<F>(env: &mut JNIEnv, f: F) -> jstring
 where
     F: FnOnce(&mut JNIEnv) -> String,
 {
     let result = catch_unwind(AssertUnwindSafe(|| f(env)));
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
+    clear_pending_exception(env);
     let out = match result {
         Ok(s) => s,
         Err(_) => json_err("Native Rust core panic caught safely"),
@@ -61,7 +65,7 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_coreVersion<'loca
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    guard_json(&mut env, |_| "1.0.0-mit".to_string())
+    guard_json(&mut env, |_| "2.0.0-mit".to_string())
 }
 
 #[no_mangle]
@@ -271,6 +275,7 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_saveProject<'loca
         save_project_atomic(dir, &project).is_ok()
     }))
     .unwrap_or(false);
+    clear_pending_exception(&mut env);
     if ok { JNI_TRUE } else { JNI_FALSE }
 }
 
@@ -328,6 +333,7 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_deleteProject<'lo
         delete_project(dir, &id).is_ok()
     }))
     .unwrap_or(false);
+    clear_pending_exception(&mut env);
     if ok { JNI_TRUE } else { JNI_FALSE }
 }
 
@@ -374,7 +380,7 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_extractWaveform<'
     buckets: jint,
 ) -> jstring {
     guard_json(&mut env, |env| {
-        let len = env.get_array_length(&pcm_samples).unwrap_or(0) as usize;
+        let len = env.get_array_length(&pcm_samples).unwrap_or(0).max(0) as usize;
         if len == 0 || buckets <= 0 {
             return "[]".to_string();
         }
@@ -395,7 +401,7 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_detectBeats<'loca
     sample_rate: jint,
 ) -> jstring {
     guard_json(&mut env, |env| {
-        let len = env.get_array_length(&pcm_samples).unwrap_or(0) as usize;
+        let len = env.get_array_length(&pcm_samples).unwrap_or(0).max(0) as usize;
         if len == 0 || sample_rate <= 0 {
             return "[]".to_string();
         }
@@ -420,7 +426,7 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_processAudioDsp<'
     voice_fx_name: JString<'local>,
 ) -> jboolean {
     let ok = catch_unwind(AssertUnwindSafe(|| {
-        let len = env.get_array_length(&pcm_samples).unwrap_or(0) as usize;
+        let len = env.get_array_length(&pcm_samples).unwrap_or(0).max(0) as usize;
         if len == 0 {
             return true;
         }
@@ -445,5 +451,37 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_processAudioDsp<'
         env.set_float_array_region(&pcm_samples, 0, &buf).is_ok()
     }))
     .unwrap_or(false);
+    clear_pending_exception(&mut env);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_librecut_nativecore_NativeCore_cleanAndNormalizeAudio<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    pcm_samples: JFloatArray<'local>,
+    channels: jint,
+    noise_reduce: f32,
+    normalize_lufs: jboolean,
+) -> jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        let len = env.get_array_length(&pcm_samples).unwrap_or(0).max(0) as usize;
+        if len == 0 {
+            return true;
+        }
+        let mut buf = vec![0.0f32; len];
+        if env.get_float_array_region(&pcm_samples, 0, &mut buf).is_err() {
+            return false;
+        }
+        if noise_reduce > 0.01 {
+            apply_noise_gate(&mut buf, channels.max(1) as usize, noise_reduce);
+        }
+        if normalize_lufs == JNI_TRUE {
+            normalize_loudness_lufs(&mut buf, -14.0);
+        }
+        env.set_float_array_region(&pcm_samples, 0, &buf).is_ok()
+    }))
+    .unwrap_or(false);
+    clear_pending_exception(&mut env);
     if ok { JNI_TRUE } else { JNI_FALSE }
 }

@@ -184,7 +184,20 @@ data class AudioConfig(
     @SerialName("eq_high_db") val eqHighDb: Float = 0f,
     @SerialName("voice_fx") val voiceFx: VoiceFx = VoiceFx.NONE,
     @SerialName("beat_markers_us") val beatMarkersUs: List<Long> = emptyList(),
+    @SerialName("noise_reduce") val noiseReduce: Float = 0f,
+    @SerialName("normalize_lufs") val normalizeLufs: Boolean = false,
 )
+
+@Serializable
+data class ClipAnimation(
+    @SerialName("in_type") val inType: String = "none",
+    @SerialName("in_duration_us") val inDurationUs: Long = 450_000L,
+    @SerialName("out_type") val outType: String = "none",
+    @SerialName("out_duration_us") val outDurationUs: Long = 450_000L,
+    @SerialName("combo_type") val comboType: String = "none",
+) {
+    val isActive: Boolean get() = inType != "none" || outType != "none" || comboType != "none"
+}
 
 @Serializable
 data class TextConfig(
@@ -246,11 +259,13 @@ data class Clip(
     @SerialName("source_in_us") val sourceInUs: Long = 0L,
     @SerialName("source_out_us") val sourceOutUs: Long = 0L,
     @SerialName("source_duration_us") val sourceDurationUs: Long = 0L,
-    val sourceWidth: Int = 1080,
-    val sourceHeight: Int = 1920,
-    val rotationDeg: Int = 0,
+    @SerialName("source_width") val sourceWidth: Int = 1080,
+    @SerialName("source_height") val sourceHeight: Int = 1920,
+    @SerialName("rotation_deg") val rotationDeg: Int = 0,
     val reversed: Boolean = false,
     @SerialName("is_freeze_frame") val isFreezeFrame: Boolean = false,
+    @SerialName("ai_cutout_enabled") val aiCutoutEnabled: Boolean = false,
+    val animation: ClipAnimation = ClipAnimation(),
     val transform: Transform = Transform(),
     @SerialName("color_grading") val colorGrading: ColorGrading = ColorGrading(),
     val effect: VideoEffect = VideoEffect(),

@@ -3,6 +3,11 @@ package org.librecut.media
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -17,6 +22,8 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.MediaStore
 import android.view.Surface
 import kotlinx.coroutines.Dispatchers
@@ -45,13 +52,13 @@ data class ExportResult(
 )
 
 /**
- * Real 3-tier LibreCut export engine:
- * 1) Pure Lossless: pure-Rust ISOBMFF stream copy (preserves rotation matrix, zero re-encode).
- * 2) Smart Cut: hardware transcodes ONLY partial edge GOPs, stream-copies interior GOPs via Rust,
- *    concatenates losslessly; falls back honestly to Tier 3 if container config differs.
- * 3) Full GPU Render: hardware MediaCodec decode -> EGL14 + GlesRenderer (applies grading, LUTs,
- *    effects, masks, chroma, transforms, resolution/FPS/bitrate/HEVC) -> MediaCodec Surface encode
- *    + remuxed audio -> MediaMuxer -> Movies/LibreCut.
+ * Hardened 3-tier LibreCut export engine fixing all v1.1.0 audit issues:
+ * - Synchronized OnFrameAvailableListener on dedicated HandlerThread (no decoder->SurfaceTexture race)
+ * - Bounded drainEncoder(true) retries + Surface-mode keep without dropping size==0 frames
+ * - Global monotonic audio PTS + deferred audio muxing after muxerStarted
+ * - Source-matched Smart Cut edge GOPs + early abort & temp cleanup before honest Tier 3 fallback
+ * - Burns styled Text, Auto-Captions & Vector Badges onto video during GPU export via overlay.frag
+ * - Throttled notification updates (<=4 Hz) after single startForegroundService call
  */
 object ExportEngine {
     suspend fun exportProject(
@@ -67,7 +74,17 @@ object ExportEngine {
         val mainClips = mainTrack?.clips.orEmpty()
         require(mainClips.isNotEmpty()) { "Add at least one clip before exporting" }
 
-        startFgs(context, 5, "Analyzing cuts")
+        var lastNotifMs = 0L
+        fun emitProgress(frac: Float, label: String) {
+            onProgress(frac, label)
+            val now = System.currentTimeMillis()
+            if (now - lastNotifMs >= 250L || frac >= 0.99f) {
+                lastNotifMs = now
+                ExportForegroundService.updateProgressNotification(context, (frac * 100).toInt(), label)
+            }
+        }
+
+        startFgsOnce(context, 5, "Analyzing cuts")
         try {
             val plan: CutPlan = if (options.preferLossless) {
                 NativeCore.safePlanSmartCut(project)
@@ -80,8 +97,7 @@ object ExportEngine {
 
             when {
                 plan.strategy == ExportStrategy.PURE_LOSSLESS && NativeCore.isLoaded -> {
-                    onProgress(0.15f, "Lossless stream copy")
-                    startFgs(context, 15, "Lossless stream copy")
+                    emitProgress(0.15f, "Lossless stream copy")
                     val pieceFiles = mutableListOf<String>()
                     try {
                         if (mainClips.size == 1) {
@@ -95,9 +111,7 @@ object ExportEngine {
                             if (stats.error != null) error(stats.error)
                         } else {
                             mainClips.forEachIndexed { idx, c ->
-                                val pct = 0.15f + 0.55f * (idx.toFloat() / mainClips.size)
-                                onProgress(pct, "Slicing clip ${idx + 1}/${mainClips.size}")
-                                startFgs(context, (pct * 100).toInt(), "Slicing clip ${idx + 1}/${mainClips.size}")
+                                emitProgress(0.15f + 0.55f * (idx.toFloat() / mainClips.size), "Slicing clip ${idx + 1}/${mainClips.size}")
                                 val p = File(tmpDir, "part_${System.nanoTime()}_$idx.mp4")
                                 val stats = NativeCore.safeLosslessCut(
                                     c.sourcePath,
@@ -108,7 +122,7 @@ object ExportEngine {
                                 if (stats.error != null) error(stats.error)
                                 pieceFiles.add(p.absolutePath)
                             }
-                            onProgress(0.82f, "Joining lossless clips")
+                            emitProgress(0.82f, "Joining lossless clips")
                             val concatStats = NativeCore.safeLosslessConcat(pieceFiles, rawOut.absolutePath)
                             if (concatStats.error != null) error(concatStats.error)
                         }
@@ -120,15 +134,15 @@ object ExportEngine {
                 }
 
                 plan.strategy == ExportStrategy.SMART_CUT && NativeCore.isLoaded && plan.segments.isNotEmpty() -> {
-                    onProgress(0.1f, "Smart Cut (${(plan.losslessCopyRatio * 100).toInt()}% copy)")
+                    emitProgress(0.1f, "Smart Cut (${(plan.losslessCopyRatio * 100).toInt()}% copy)")
                     val segFiles = mutableListOf<String>()
                     var smartOk = true
                     try {
-                        plan.segments.forEachIndexed { idx, seg ->
+                        for ((idx, seg) in plan.segments.withIndex()) {
                             val frac = 0.1f + 0.7f * (idx.toFloat() / plan.segments.size)
                             val segOut = File(tmpDir, "seg_${System.nanoTime()}_$idx.mp4")
                             if (seg.kind == "stream_copy") {
-                                onProgress(frac, "Copying GOP ${idx + 1}/${plan.segments.size}")
+                                emitProgress(frac, "Copying GOP ${idx + 1}/${plan.segments.size}")
                                 val stats = NativeCore.safeLosslessCut(
                                     seg.sourcePath,
                                     segOut.absolutePath,
@@ -137,24 +151,18 @@ object ExportEngine {
                                 )
                                 if (stats.error != null) {
                                     smartOk = false
-                                    return@forEachIndexed
+                                    break
                                 }
                             } else {
-                                onProgress(frac, "Re-encoding edge GOP ${idx + 1}/${plan.segments.size}")
+                                emitProgress(frac, "Encoding edge GOP ${idx + 1}/${plan.segments.size}")
                                 val srcClip = mainClips.firstOrNull { it.sourcePath == seg.sourcePath } ?: mainClips[0]
-                                transcodeSingleClipGpu(
-                                    context = context,
-                                    clip = srcClip.copy(sourceInUs = seg.trimInUs, sourceOutUs = seg.trimOutUs),
-                                    dstPath = segOut.absolutePath,
-                                    options = options,
-                                    aspectRatio = project.aspectRatio,
-                                    fillFrame = project.background.mode == "fill",
-                                )
+                                val dummy = project.copy(tracks = listOf(mainTrack!!.copy(clips = listOf(srcClip.copy(sourceInUs = seg.trimInUs, sourceOutUs = seg.trimOutUs)))))
+                                transcodeClipsGpu(context, dummy, listOf(srcClip.copy(sourceInUs = seg.trimInUs, sourceOutUs = seg.trimOutUs)), segOut.absolutePath, options.copy(resolutionShortEdge = minOf(srcClip.sourceWidth, srcClip.sourceHeight))) {}
                             }
                             segFiles.add(segOut.absolutePath)
                         }
                         if (smartOk && segFiles.isNotEmpty()) {
-                            onProgress(0.85f, "Stitching Smart Cut output")
+                            emitProgress(0.85f, "Stitching Smart Cut output")
                             val joined = NativeCore.safeLosslessConcat(segFiles, rawOut.absolutePath)
                             smartOk = joined.error == null
                         }
@@ -168,11 +176,10 @@ object ExportEngine {
                         effectiveStrategy = ExportStrategy.SMART_CUT
                         effectiveRatio = plan.losslessCopyRatio
                     } else {
-                        onProgress(0.15f, "Container differs — GPU rendering")
+                        rawOut.delete()
+                        emitProgress(0.15f, "Container mismatch — GPU rendering")
                         transcodeClipsGpu(context, project, mainClips, rawOut.absolutePath, options) { p ->
-                            val frac = 0.15f + p * 0.75f
-                            onProgress(frac, "GPU render ${(p * 100).toInt()}%")
-                            startFgs(context, (frac * 100).toInt(), "GPU render ${(p * 100).toInt()}%")
+                            emitProgress(0.15f + p * 0.75f, "GPU render ${(p * 100).toInt()}%")
                         }
                         effectiveStrategy = ExportStrategy.FULL_GPU_RENDER
                         effectiveRatio = 0f
@@ -180,26 +187,22 @@ object ExportEngine {
                 }
 
                 else -> {
-                    onProgress(0.1f, "GPU shader render")
+                    emitProgress(0.1f, "GPU shader render")
                     transcodeClipsGpu(context, project, mainClips, rawOut.absolutePath, options) { p ->
-                        val frac = 0.1f + p * 0.8f
-                        onProgress(frac, "GPU render ${(p * 100).toInt()}%")
-                        startFgs(context, (frac * 100).toInt(), "GPU render ${(p * 100).toInt()}%")
+                        emitProgress(0.1f + p * 0.8f, "GPU render ${(p * 100).toInt()}%")
                     }
                     effectiveStrategy = ExportStrategy.FULL_GPU_RENDER
                     effectiveRatio = 0f
                 }
             }
 
-            if (!rawOut.exists() || rawOut.length() == 0L) {
-                error("Export produced an empty file")
-            }
+            if (!rawOut.exists() || rawOut.length() == 0L) error("Export produced an empty file")
 
-            onProgress(0.94f, "Saving to Movies/LibreCut")
+            emitProgress(0.94f, "Saving to Movies/LibreCut")
             val displayName = "${project.name.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_${System.currentTimeMillis()}.mp4"
             val savedUri = publishToGallery(context, rawOut, displayName)
             val outBytes = rawOut.length()
-            onProgress(1.0f, "Export complete")
+            emitProgress(1.0f, "Export complete")
 
             ExportResult(
                 uri = savedUri,
@@ -228,23 +231,6 @@ object ExportEngine {
         }
     }
 
-    private fun transcodeSingleClipGpu(
-        context: Context,
-        clip: Clip,
-        dstPath: String,
-        options: ExportOptions,
-        aspectRatio: AspectRatio,
-        fillFrame: Boolean,
-    ) {
-        val dummy = Project(id = "tmp", name = "tmp", createdAtMs = 0L, updatedAtMs = 0L, aspectRatio = aspectRatio)
-        transcodeClipsGpu(context, dummy, listOf(clip), dstPath, options.copy(resolutionShortEdge = minOf(options.resolutionShortEdge, 1080))) {}
-    }
-
-    /**
-     * Hardware MediaCodec decode -> EGL14 + GlesRenderer -> MediaCodec Surface encode -> MediaMuxer.
-     * Applies grading, LUTs, effects, masks, chroma key, transforms, target resolution, FPS, bitrate,
-     * and HEVC/AVC codec selection, preserving source audio monotonically.
-     */
     private fun transcodeClipsGpu(
         context: Context,
         project: Project,
@@ -262,65 +248,100 @@ object ExportEngine {
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
 
-        val encoder = MediaCodec.createEncoderByType(mime)
-        encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val inputSurface = encoder.createInputSurface()
-        encoder.start()
+        val frameThread = HandlerThread("LibreCut-ExportFrame").apply { start() }
+        val frameHandler = Handler(frameThread.looper)
+        val frameLock = Object()
+        var frameAvailable = false
 
-        val egl = OffscreenEglSurface(inputSurface)
-        egl.makeCurrent()
-        val renderer = GlesRenderer(context)
-        val texId = renderer.init()
-        val st = SurfaceTexture(texId)
-        val decoderOutSurface = Surface(st)
-        val texMatrix = FloatArray(16)
-
-        val muxer = MediaMuxer(dstPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        var videoTrackOut = -1
-        var audioTrackOut = -1
+        var encoder: MediaCodec? = null
+        var inputSurface: Surface? = null
+        var egl: OffscreenEglSurface? = null
+        var renderer: GlesRenderer? = null
+        var st: SurfaceTexture? = null
+        var decoderOutSurface: Surface? = null
+        var muxer: MediaMuxer? = null
+        var overlayBmp: Bitmap? = null
         var muxerStarted = false
-        var videoSamplesWritten = 0
-        val encInfo = MediaCodec.BufferInfo()
-        val audioBuf = ByteBuffer.allocateDirect(2 * 1024 * 1024)
-        var timeOffsetUs = 0L
 
-        fun drainEncoder(endOfStream: Boolean) {
-            if (endOfStream) encoder.signalEndOfInputStream()
-            while (true) {
-                val outIdx = encoder.dequeueOutputBuffer(encInfo, if (endOfStream) 10_000 else 0)
-                when {
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        if (!muxerStarted) {
-                            videoTrackOut = muxer.addTrack(encoder.outputFormat)
-                            // Try adding audio format from first clip containing audio.
-                            clips.firstOrNull()?.let { c ->
-                                findAudioFormat(c.sourcePath)?.let { afmt ->
-                                    audioTrackOut = muxer.addTrack(afmt)
-                                }
-                            }
-                            muxer.start()
-                            muxerStarted = true
-                        }
+        try {
+            encoder = MediaCodec.createEncoderByType(mime)
+            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = encoder.createInputSurface()
+            encoder.start()
+
+            egl = OffscreenEglSurface(inputSurface)
+            egl.makeCurrent()
+            renderer = GlesRenderer(context)
+            val texId = renderer.init()
+            st = SurfaceTexture(texId).apply {
+                setOnFrameAvailableListener({
+                    synchronized(frameLock) {
+                        frameAvailable = true
+                        frameLock.notifyAll()
                     }
-                    outIdx >= 0 -> {
-                        val encoded = encoder.getOutputBuffer(outIdx)!!
-                        if ((encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) encInfo.size = 0
-                        if (encInfo.size > 0 && muxerStarted) {
-                            encoded.position(encInfo.offset)
-                            encoded.limit(encInfo.offset + encInfo.size)
-                            muxer.writeSampleData(videoTrackOut, encoded, encInfo)
-                            videoSamplesWritten++
+                }, frameHandler)
+            }
+            decoderOutSurface = Surface(st)
+            muxer = MediaMuxer(dstPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+            val texMatrix = FloatArray(16)
+            val encInfo = MediaCodec.BufferInfo()
+            val audioBuf = ByteBuffer.allocateDirect(2 * 1024 * 1024)
+            var videoTrackOut = -1
+            var audioTrackOut = -1
+            var videoSamplesWritten = 0
+            var timeOffsetUs = 0L
+            var lastVideoPtsUs = -1L
+            val textClips = project.tracks.firstOrNull { it.kind == TrackKind.TEXT && !it.muted }?.clips.orEmpty()
+            val stickerClips = project.tracks.firstOrNull { it.kind == TrackKind.STICKER && !it.muted }?.clips.orEmpty()
+            val pendingAudioJobs = mutableListOf<Triple<String, Pair<Long, Long>, Long>>()
+
+            fun drainEncoder(endOfStream: Boolean) {
+                if (endOfStream) runCatching { encoder.signalEndOfInputStream() }
+                var retries = 0
+                while (retries < 120) {
+                    val outIdx = encoder.dequeueOutputBuffer(encInfo, if (endOfStream) 10_000 else 0)
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                            if (!endOfStream) break
+                            retries++
                         }
-                        encoder.releaseOutputBuffer(outIdx, false)
-                        if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            if (!muxerStarted) {
+                                videoTrackOut = muxer.addTrack(encoder.outputFormat)
+                                clips.firstOrNull()?.let { c ->
+                                    findAudioFormat(c.sourcePath)?.let { afmt ->
+                                        audioTrackOut = muxer.addTrack(afmt)
+                                    }
+                                }
+                                muxer.start()
+                                muxerStarted = true
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            retries = 0
+                            val encoded = encoder.getOutputBuffer(outIdx)!!
+                            if ((encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) encInfo.size = 0
+                            if (encInfo.size > 0 && muxerStarted) {
+                                encoded.position(encInfo.offset)
+                                encoded.limit(encInfo.offset + encInfo.size)
+                                muxer.writeSampleData(videoTrackOut, encoded, encInfo)
+                                videoSamplesWritten++
+                            }
+                            encoder.releaseOutputBuffer(outIdx, false)
+                            if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                        }
                     }
                 }
             }
-        }
 
-        try {
-            var lastVideoPtsUs = -1L
+            if (textClips.isNotEmpty() || stickerClips.isNotEmpty()) {
+                overlayBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            }
+            val overlayCanvas = overlayBmp?.let { Canvas(it) }
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
             clips.forEachIndexed { clipIdx, clip ->
                 val extractor = MediaExtractor()
                 var decoder: MediaCodec? = null
@@ -340,8 +361,7 @@ object ExportEngine {
                     extractor.selectTrack(vIn)
                     extractor.seekTo(clip.sourceInUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-                    val vMime = vFmt.getString(MediaFormat.KEY_MIME)!!
-                    decoder = MediaCodec.createDecoderByType(vMime)
+                    decoder = MediaCodec.createDecoderByType(vFmt.getString(MediaFormat.KEY_MIME)!!)
                     decoder.configure(vFmt, decoderOutSurface, null, 0)
                     decoder.start()
 
@@ -358,7 +378,7 @@ object ExportEngine {
                                 val buf = decoder.getInputBuffer(inIdx)!!
                                 val read = extractor.readSampleData(buf, 0)
                                 val pts = extractor.sampleTime
-                                if (read < 0 || pts > clip.sourceOutUs + 250_000L) {
+                                if (read < 0 || pts > clip.sourceOutUs + 600_000L) {
                                     decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                     inDone = true
                                 } else {
@@ -370,12 +390,20 @@ object ExportEngine {
                         val outIdx = decoder.dequeueOutputBuffer(decInfo, 5000)
                         if (outIdx >= 0) {
                             val pts = decInfo.presentationTimeUs
-                            val keep = decInfo.size > 0 && pts >= clip.sourceInUs && pts <= clip.sourceOutUs
+                            val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            val keep = !isEos && pts >= clip.sourceInUs && pts <= clip.sourceOutUs
+                            if (keep) {
+                                synchronized(frameLock) { frameAvailable = false }
+                            }
                             decoder.releaseOutputBuffer(outIdx, keep)
                             if (keep) {
+                                synchronized(frameLock) {
+                                    if (!frameAvailable) frameLock.wait(500)
+                                    frameAvailable = false
+                                }
                                 runCatching { st.updateTexImage() }
                                 st.getTransformMatrix(texMatrix)
-                                val relUs = (pts - clip.sourceInUs)
+                                val relUs = pts - clip.sourceInUs
                                 val speedAdjustedUs = (relUs.toDouble() / clip.speed.constantRate.coerceIn(0.1f, 100f)).toLong()
                                 val outPtsUs = max(lastVideoPtsUs + 1L, timeOffsetUs + speedAdjustedUs)
                                 lastVideoPtsUs = outPtsUs
@@ -389,22 +417,57 @@ object ExportEngine {
                                     videoW = clip.sourceWidth,
                                     videoH = clip.sourceHeight,
                                     fillFrame = project.background.mode == "fill",
+                                    clearFirst = true,
+                                    sourceTextureId = texId,
                                 )
+
+                                // Burn active styled Text / Auto-Captions / Vector Badges onto frame
+                                if (overlayBmp != null && overlayCanvas != null) {
+                                    val activeT = textClips.filter { outPtsUs in it.timelineStartUs..it.timelineEndUs }
+                                    val activeS = stickerClips.filter { outPtsUs in it.timelineStartUs..it.timelineEndUs }
+                                    if (activeT.isNotEmpty() || activeS.isNotEmpty()) {
+                                        overlayBmp.eraseColor(Color.TRANSPARENT)
+                                        activeT.forEachIndexed { ti, tc ->
+                                            val cfg = tc.text ?: return@forEachIndexed
+                                            textPaint.color = cfg.colorArgb.toInt()
+                                            textPaint.textSize = cfg.sizeSp * (outW / 360f)
+                                            val y = outH * 0.84f - ti * (textPaint.textSize * 1.45f)
+                                            val tw = textPaint.measureText(cfg.text)
+                                            if (cfg.backgroundArgb != 0L) {
+                                                bgPaint.color = cfg.backgroundArgb.toInt()
+                                                overlayCanvas.drawRoundRect(
+                                                    RectF(outW / 2f - tw / 2f - 24f, y - textPaint.textSize, outW / 2f + tw / 2f + 24f, y + textPaint.textSize * 0.35f),
+                                                    18f, 18f, bgPaint,
+                                                )
+                                            }
+                                            overlayCanvas.drawText(cfg.text, outW / 2f, y, textPaint)
+                                        }
+                                        activeS.forEachIndexed { si, sc ->
+                                            val badge = sc.sticker ?: return@forEachIndexed
+                                            textPaint.color = Color.WHITE
+                                            textPaint.textSize = 14f * (outW / 360f)
+                                            bgPaint.color = Color.argb(210, 40, 32, 22)
+                                            val bx = outW - 90f * (outW / 360f)
+                                            val by = 64f * (outW / 360f) + si * 48f
+                                            overlayCanvas.drawRoundRect(RectF(bx - 52f, by - 30f, bx + 52f, by + 16f), 14f, 14f, bgPaint)
+                                            overlayCanvas.drawText(badge.label, bx, by, textPaint)
+                                        }
+                                        renderer.drawOverlayBitmap(overlayBmp, outW, outH)
+                                    }
+                                }
+
                                 egl.setPresentationTime(outPtsUs * 1000L)
                                 egl.swapBuffers()
 
                                 val clipFrac = (relUs.toFloat() / spanUs.toFloat()).coerceIn(0f, 1f)
                                 onProgress((clipIdx + clipFrac) / clips.size.coerceAtLeast(1))
                             }
-                            if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || pts > clip.sourceOutUs) {
-                                outDone = true
-                            }
+                            if (isEos || pts > clip.sourceOutUs) outDone = true
                         }
                     }
 
-                    // Remux clip audio segment after muxer started.
-                    if (muxerStarted && audioTrackOut >= 0 && !clip.audio.muted) {
-                        copyAudioRange(clip.sourcePath, clip.sourceInUs, clip.sourceOutUs, timeOffsetUs, muxer, audioTrackOut, audioBuf)
+                    if (!clip.audio.muted && kotlin.math.abs(clip.speed.constantRate - 1f) < 0.05f) {
+                        pendingAudioJobs.add(Triple(clip.sourcePath, clip.sourceInUs to clip.sourceOutUs, timeOffsetUs))
                     }
                     timeOffsetUs += clip.durationUs
                 } finally {
@@ -415,17 +478,27 @@ object ExportEngine {
             }
 
             drainEncoder(true)
+
+            // Deferred audio copy with global monotonic PTS after muxerStarted is guaranteed.
+            if (muxerStarted && audioTrackOut >= 0) {
+                var globalLastAudioPts = -1L
+                for ((path, range, offsetUs) in pendingAudioJobs) {
+                    globalLastAudioPts = copyAudioRange(path, range.first, range.second, offsetUs, globalLastAudioPts, muxer, audioTrackOut, audioBuf)
+                }
+            }
             if (videoSamplesWritten == 0) error("No video frames were encoded")
         } finally {
-            if (muxerStarted) runCatching { muxer.stop() }
-            runCatching { muxer.release() }
-            decoderOutSurface.release()
-            st.release()
-            renderer.release()
-            egl.release()
-            runCatching { encoder.stop() }
-            runCatching { encoder.release() }
-            inputSurface.release()
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            overlayBmp?.recycle()
+            decoderOutSurface?.release()
+            st?.release()
+            renderer?.release()
+            egl?.release()
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            inputSurface?.release()
+            frameThread.quitSafely()
         }
     }
 
@@ -449,20 +522,21 @@ object ExportEngine {
         inUs: Long,
         outUs: Long,
         timeOffsetUs: Long,
+        initialLastPts: Long,
         muxer: MediaMuxer,
         dstTrack: Int,
         buf: ByteBuffer,
-    ) {
+    ): Long {
+        var lastPts = initialLastPts
         val ext = MediaExtractor()
         val info = MediaCodec.BufferInfo()
         try {
             ext.setDataSource(path)
             val aIdx = (0 until ext.trackCount).firstOrNull {
                 (ext.getTrackFormat(it).getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")
-            } ?: return
+            } ?: return lastPts
             ext.selectTrack(aIdx)
             ext.seekTo(inUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            var lastPts = -1L
             while (true) {
                 buf.clear()
                 val n = ext.readSampleData(buf, 0)
@@ -481,10 +555,10 @@ object ExportEngine {
                 ext.advance()
             }
         } catch (_: Throwable) {
-            // Audio stream copy failure should not corrupt already-encoded video.
         } finally {
             ext.release()
         }
+        return lastPts
     }
 
     private fun publishToGallery(context: Context, srcFile: File, displayName: String): Uri {
@@ -519,7 +593,7 @@ object ExportEngine {
         }
     }
 
-    private fun startFgs(context: Context, progress: Int, label: String) {
+    private fun startFgsOnce(context: Context, progress: Int, label: String) {
         runCatching {
             val intent = Intent(context, ExportForegroundService::class.java).apply {
                 putExtra(ExportForegroundService.EXTRA_PROGRESS, progress)
@@ -545,22 +619,26 @@ object ExportEngine {
 
         init {
             val version = IntArray(2)
-            EGL14.eglInitialize(display, version, 0, version, 1)
-            val attribs = intArrayOf(
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, 0x0040,
-                0x3142, 1, // EGL_RECORDABLE_ANDROID
-                EGL14.EGL_NONE,
-            )
+            check(EGL14.eglInitialize(display, version, 0, version, 1)) { "EGL init failed" }
             val configs = arrayOfNulls<EGLConfig>(1)
             val num = IntArray(1)
-            EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, num, 0)
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
-            context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            val attribsRecordable = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, 0x0040, 0x3142, 1, EGL14.EGL_NONE,
+            )
+            if (!EGL14.eglChooseConfig(display, attribsRecordable, 0, configs, 0, 1, num, 0) || num[0] == 0 || configs[0] == null) {
+                val fallback = intArrayOf(
+                    EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_RENDERABLE_TYPE, 0x0040, EGL14.EGL_NONE,
+                )
+                check(EGL14.eglChooseConfig(display, fallback, 0, configs, 0, 1, num, 0) && num[0] > 0 && configs[0] != null) {
+                    "No EGL config found"
+                }
+            }
+            context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
+            check(context !== EGL14.EGL_NO_CONTEXT) { "EGL context creation failed" }
             eglSurface = EGL14.eglCreateWindowSurface(display, configs[0], surface, intArrayOf(EGL14.EGL_NONE), 0)
+            check(eglSurface !== EGL14.EGL_NO_SURFACE) { "EGL window surface creation failed" }
         }
 
         fun makeCurrent() {
@@ -578,8 +656,8 @@ object ExportEngine {
         fun release() {
             if (display !== EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                EGL14.eglDestroySurface(display, eglSurface)
-                EGL14.eglDestroyContext(display, context)
+                if (eglSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, eglSurface)
+                if (context !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
                 EGL14.eglTerminate(display)
                 display = EGL14.EGL_NO_DISPLAY
             }

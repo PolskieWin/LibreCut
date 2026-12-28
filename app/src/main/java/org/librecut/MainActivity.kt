@@ -1,5 +1,7 @@
 package org.librecut
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -21,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -48,18 +51,14 @@ class MainActivity : ComponentActivity() {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val lifecycleOwner = LocalLifecycleOwner.current
 
-                // Pause playback whenever the app enters background.
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_STOP) {
-                            viewModel.pausePlayback()
-                        }
+                        if (event == Lifecycle.Event.ON_STOP) viewModel.pausePlayback()
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
 
-                // Back returns from Editor -> ProjectsHub instead of closing the app.
                 BackHandler(enabled = ui.activeProject != null && ui.activeSheet == ActiveSheet.None) {
                     viewModel.closeEditor()
                 }
@@ -75,6 +74,9 @@ class MainActivity : ComponentActivity() {
                 }
                 val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                     if (uri != null) viewModel.importAudioUri(uri)
+                }
+                val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                    if (granted) viewModel.startVoiceover()
                 }
 
                 LaunchedEffect(ui.message) {
@@ -92,7 +94,6 @@ class MainActivity : ComponentActivity() {
                             projects = ui.projects,
                             projectThumbs = ui.projectThumbs,
                             nativeLoaded = ui.nativeLoaded,
-                            backendLabel = "GLES 3.0",
                             onNewProject = { viewModel.createProject() },
                             onLosslessQuickCut = { quickCutPicker.launch(arrayOf("video/*")) },
                             onOpenProject = { viewModel.openProject(it) },
@@ -106,12 +107,11 @@ class MainActivity : ComponentActivity() {
                             onBack = { viewModel.closeEditor() },
                             onAddVideo = { videoPicker.launch(arrayOf("video/*")) },
                             onAddOverlay = { overlayPicker.launch(arrayOf("video/*")) },
-                            onAddAudio = { audioPicker.launch(arrayOf("audio/*")) },
                             onTogglePlay = { viewModel.togglePlayback() },
                             onSeek = { viewModel.seekTo(it) },
                             onZoomChange = { viewModel.setZoom(it) },
                             onSelectClip = { viewModel.selectClip(it) },
-                            onTrimClip = { id, inUs, outUs -> viewModel.trimClip(id, inUs, outUs) },
+                            onTrimDelta = { id, lp, rp, pps -> viewModel.trimClipByDelta(id, lp, rp, pps) },
                             onTrimFinished = { viewModel.commitUndoBatch() },
                             onSplit = { viewModel.splitAtPlayhead() },
                             onUndo = { viewModel.undo() },
@@ -123,17 +123,8 @@ class MainActivity : ComponentActivity() {
                             onDelete = { viewModel.deleteSelectedClip() },
                             onToggleMute = { viewModel.toggleTrackMute(it) },
                             onOpenSheet = { viewModel.openSheet(it) },
-                            onTransformDelta = { dx, dy, zoom, rot ->
-                                val curr = ui.selectedClip?.transform ?: return@EditorStudioScreen
-                                viewModel.updateTransform(
-                                    curr.copy(
-                                        x = (curr.x + dx * 2f).coerceIn(-2f, 2f),
-                                        y = (curr.y + dy * 2f).coerceIn(-2f, 2f),
-                                        scale = (curr.scale * zoom).coerceIn(0.2f, 4f),
-                                        rotationDeg = curr.rotationDeg + rot,
-                                    ),
-                                )
-                            },
+                            onTransformDelta = { dx, dy, zoom, rot -> viewModel.applyTransformDelta(dx, dy, zoom, rot) },
+                            onTransformEnd = { viewModel.commitUndoBatch() },
                         )
                     }
 
@@ -146,6 +137,17 @@ class MainActivity : ComponentActivity() {
                         onUpdateTransition = { viewModel.updateTransition(it) },
                         onUpdateMask = { viewModel.updateMask(it) },
                         onUpdateChroma = { viewModel.updateChromaKey(it) },
+                        onUpdateTransform = { viewModel.updateTransform(it) },
+                        onRotate90 = { viewModel.rotateSelected90() },
+                        onFlipH = { viewModel.flipSelectedH() },
+                        onFlipV = { viewModel.flipSelectedV() },
+                        onUpdateAnimation = { viewModel.updateAnimation(it) },
+                        onDownloadModel = { viewModel.downloadAiModel(it) },
+                        onDeleteModel = { viewModel.deleteAiModel(it) },
+                        onRunAutoCaptions = { viewModel.runAutoCaptions(it) },
+                        onToggleAiCutout = { viewModel.toggleAiCutout() },
+                        onRunAutoBeatCut = { viewModel.runAutoBeatCut() },
+                        onRunAutoEnhance = { viewModel.runAutoEnhance() },
                         onAddText = { viewModel.addTextClip(it) },
                         onUpdateText = { id, cfg -> viewModel.updateTextClip(id, cfg) },
                         onImportSrt = { viewModel.importSrtText(it) },
@@ -153,6 +155,15 @@ class MainActivity : ComponentActivity() {
                         onUpdateAudio = { viewModel.updateAudio(it) },
                         onExtractAudio = { viewModel.extractAudioFromSelected() },
                         onImportAudio = { audioPicker.launch(arrayOf("audio/*")) },
+                        onToggleVoiceover = {
+                            if (ui.isRecordingVoiceover) {
+                                viewModel.stopVoiceover()
+                            } else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                viewModel.startVoiceover()
+                            } else {
+                                micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
                         onAddKeyframe = { viewModel.addKeyframeAtPlayhead(it) },
                         onDeleteKeyframe = { clipId, kfId -> viewModel.deleteKeyframe(clipId, kfId) },
                         onUpdateAspect = { viewModel.updateAspectRatio(it) },
@@ -163,10 +174,7 @@ class MainActivity : ComponentActivity() {
                         onClearExport = { viewModel.clearExportState() },
                     )
 
-                    SnackbarHost(
-                        hostState = snackbarHostState,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 84.dp),
-                    )
+                    SnackbarHost(hostState = snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 84.dp))
                 }
             }
         }

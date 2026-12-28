@@ -27,7 +27,7 @@ pub fn soft_limit(x: f32) -> f32 {
 }
 
 pub fn apply_fades(samples: &mut [f32], channels: usize, sample_rate: f32, fade_in_us: i64, fade_out_us: i64) {
-    let ch = channels.clamp(1, 2);
+    let ch = channels.max(1);
     let total_frames = samples.len() / ch;
     if total_frames == 0 {
         return;

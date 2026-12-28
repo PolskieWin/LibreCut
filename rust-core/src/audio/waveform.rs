@@ -4,7 +4,7 @@ pub fn compute_waveform_peaks(samples: &[f32], channels: usize, buckets: usize) 
     if samples.is_empty() || buckets == 0 {
         return Vec::new();
     }
-    let ch = channels.clamp(1, 2);
+    let ch = channels.max(1);
     let total_frames = samples.len() / ch;
     if total_frames == 0 {
         return vec![0.0; buckets];
@@ -44,7 +44,7 @@ pub fn detect_beats_us(samples: &[f32], channels: usize, sample_rate: u32) -> Ve
     if samples.is_empty() || sample_rate == 0 {
         return Vec::new();
     }
-    let ch = channels.clamp(1, 2);
+    let ch = channels.max(1);
     let total_frames = samples.len() / ch;
     let hop = ((sample_rate as f32) * 0.023).round().max(128.0) as usize;
     if total_frames < hop * 4 {

@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +31,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,12 +64,11 @@ fun EditorStudioScreen(
     onBack: () -> Unit,
     onAddVideo: () -> Unit,
     onAddOverlay: () -> Unit,
-    onAddAudio: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onZoomChange: (Float) -> Unit,
     onSelectClip: (String?) -> Unit,
-    onTrimClip: (String, Long, Long) -> Unit,
+    onTrimDelta: (String, Float, Float, Float) -> Unit,
     onTrimFinished: () -> Unit,
     onSplit: () -> Unit,
     onUndo: () -> Unit,
@@ -81,23 +81,28 @@ fun EditorStudioScreen(
     onToggleMute: (String) -> Unit,
     onOpenSheet: (ActiveSheet) -> Unit,
     onTransformDelta: (Float, Float, Float, Float) -> Unit,
+    onTransformEnd: () -> Unit,
 ) {
     val project = ui.activeProject ?: return
     val studio = LocalStudioColors.current
     val haptic = rememberHaptics()
+    val latestTransform by rememberUpdatedState(onTransformDelta)
+    val latestTransformEnd by rememberUpdatedState(onTransformEnd)
 
     val mainTrack = project.tracks.firstOrNull { it.kind == TrackKind.MAIN_VIDEO }
+    val overlayTrack = project.tracks.firstOrNull { it.kind == TrackKind.OVERLAY && !it.muted }
     val audioTrack = project.tracks.firstOrNull { it.kind == TrackKind.AUDIO }
     val activeClip = mainTrack?.clips?.firstOrNull { ui.playheadUs in it.timelineStartUs until it.timelineEndUs }
         ?: mainTrack?.clips?.lastOrNull()
+    val activeOverlay = overlayTrack?.clips?.firstOrNull { ui.playheadUs in it.timelineStartUs until it.timelineEndUs }
     val activeAudioClip = audioTrack?.clips?.firstOrNull { ui.playheadUs in it.timelineStartUs until it.timelineEndUs }
-    val activeTexts = project.tracks.firstOrNull { it.kind == TrackKind.TEXT }?.clips
+    val activeTexts = project.tracks.firstOrNull { it.kind == TrackKind.TEXT && !it.muted }?.clips
         ?.filter { ui.playheadUs in it.timelineStartUs..it.timelineEndUs }.orEmpty()
-    val activeStickers = project.tracks.firstOrNull { it.kind == TrackKind.STICKER }?.clips
+    val activeStickers = project.tracks.firstOrNull { it.kind == TrackKind.STICKER && !it.muted }?.clips
         ?.filter { ui.playheadUs in it.timelineStartUs..it.timelineEndUs }.orEmpty()
 
     val monitorBlock: @Composable (Modifier) -> Unit = { mod ->
-        Box(
+        BoxWithConstraints(
             modifier = mod
                 .background(studio.monitorSurface)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -111,23 +116,20 @@ fun EditorStudioScreen(
                 AspectRatio.CLASSIC_4_3 -> 4f / 3f
                 AspectRatio.CINEMA_21_9 -> 21f / 9f
             }
+            val availW = maxWidth
+            val availH = maxHeight
+            val boxW = if (availW / availH > canvasRatio) availH * canvasRatio else availW
+            val boxH = if (availW / availH > canvasRatio) availH else availW / canvasRatio
 
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .aspectRatio(canvasRatio, matchHeightConstraintsFirst = true)
+                    .size(width = boxW.coerceAtLeast(80.dp), height = boxH.coerceAtLeast(80.dp))
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color.Black)
-                    .border(
-                        width = 1.dp,
-                        color = if (ui.selectedClipId != null) studio.playhead.copy(alpha = 0.7f) else studio.hairline,
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                    .pointerInput(ui.selectedClipId) {
+                    .border(1.dp, if (ui.selectedClipId != null) studio.playhead.copy(alpha = 0.7f) else studio.hairline, RoundedCornerShape(12.dp))
+                    .pointerInput(Unit) {
                         detectTransformGestures { _, pan, zoom, rotation ->
-                            if (ui.selectedClipId != null) {
-                                onTransformDelta(pan.x / size.width.coerceAtLeast(1), pan.y / size.height.coerceAtLeast(1), zoom, rotation)
-                            }
+                            latestTransform(pan.x / size.width.coerceAtLeast(1), pan.y / size.height.coerceAtLeast(1), zoom, rotation)
                         }
                     },
                 contentAlignment = Alignment.Center,
@@ -135,7 +137,9 @@ fun EditorStudioScreen(
                 if (activeClip != null && activeClip.sourcePath.isNotBlank()) {
                     VideoPreviewSurface(
                         videoClip = activeClip,
+                        overlayClip = activeOverlay,
                         extraAudioClip = activeAudioClip,
+                        cutoutMatte = ui.aiState.cutoutMatte,
                         background = project.background,
                         playheadUs = ui.playheadUs,
                         isPlaying = ui.isPlaying,
@@ -145,10 +149,7 @@ fun EditorStudioScreen(
                     )
                 } else {
                     FilledTonalButton(
-                        onClick = {
-                            haptic(StudioHaptic.Tap)
-                            onAddVideo()
-                        },
+                        onClick = { haptic(StudioHaptic.Tap); onAddVideo() },
                         shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.height(48.dp),
                     ) {
@@ -158,30 +159,23 @@ fun EditorStudioScreen(
                     }
                 }
 
-                // Live sticker overlays
-                activeStickers.forEach { stk ->
-                    stk.sticker?.let { s ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(12.dp),
-                        ) {
-                            Text(
-                                text = s.label,
-                                style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSecondaryContainer),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
+                // Live sticker badges
+                Column(
+                    modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    activeStickers.forEach { stk ->
+                        stk.sticker?.let { s ->
+                            Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(8.dp)) {
+                                Text(s.label, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSecondaryContainer), modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                            }
                         }
                     }
                 }
 
-                // Live styled text overlays
+                // Live styled text & Whisper auto-captions
                 Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 20.dp, start = 12.dp, end = 12.dp),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 18.dp, start = 12.dp, end = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -207,14 +201,10 @@ fun EditorStudioScreen(
         }
     }
 
-    val transportAndTimeline: @Composable (Modifier) -> Unit = { mod ->
+    val transportAndTimeline: @Composable (Modifier, Boolean) -> Unit = { mod, isLandscape ->
         Column(modifier = mod.background(MaterialTheme.colorScheme.surface)) {
-            // Transport bar with M3E morphing Play/Pause & DigitRoll timecode
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-                    .padding(horizontal = 12.dp),
+                modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -234,52 +224,28 @@ fun EditorStudioScreen(
                         ),
                         modifier = Modifier.size(48.dp).statePulse(ui.isPlaying),
                     ) {
-                        Icon(
-                            painter = painterResource(if (ui.isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
-                            contentDescription = if (ui.isPlaying) "Pause" else "Play",
-                            modifier = Modifier.size(20.dp),
-                        )
+                        Icon(painter = painterResource(if (ui.isPlaying) R.drawable.ic_pause else R.drawable.ic_play), contentDescription = if (ui.isPlaying) "Pause" else "Play", modifier = Modifier.size(20.dp))
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        DigitRoll(
-                            text = TimecodeFormatter.formatTabular(ui.playheadUs),
-                            style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurface),
-                        )
-                        Text(
-                            text = " / ${TimecodeFormatter.formatTabular(project.totalDurationUs)}",
-                            style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
-                        )
+                        if (ui.isPlaying) {
+                            // Calm static tabular clock during 60Hz playback (zero spring churn)
+                            Text(TimecodeFormatter.formatTabular(ui.playheadUs), style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurface))
+                        } else {
+                            DigitRoll(text = TimecodeFormatter.formatTabular(ui.playheadUs), style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurface))
+                        }
+                        Text(" / ${TimecodeFormatter.formatTabular(project.totalDurationUs)}", style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
                     }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onKeyframe,
-                        enabled = ui.selectedClipId != null,
-                        modifier = Modifier.size(48.dp),
-                    ) {
-                        Icon(
-                            painterResource(R.drawable.ic_keyframe),
-                            contentDescription = "Keyframes",
-                            tint = if (ui.selectedClipId != null) studio.playhead else MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(18.dp),
-                        )
+                    IconButton(onClick = onKeyframe, enabled = ui.selectedClipId != null, modifier = Modifier.size(48.dp)) {
+                        Icon(painterResource(R.drawable.ic_keyframe), contentDescription = "Keyframes", tint = if (ui.selectedClipId != null) studio.playhead else MaterialTheme.colorScheme.outline, modifier = Modifier.size(18.dp))
                     }
                     IconButton(onClick = onUndo, enabled = ui.canUndo, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            painterResource(R.drawable.ic_undo),
-                            contentDescription = "Undo",
-                            tint = if (ui.canUndo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        Icon(painterResource(R.drawable.ic_undo), contentDescription = "Undo", tint = if (ui.canUndo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline, modifier = Modifier.size(18.dp))
                     }
                     IconButton(onClick = onRedo, enabled = ui.canRedo, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            painterResource(R.drawable.ic_redo),
-                            contentDescription = "Redo",
-                            tint = if (ui.canRedo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        Icon(painterResource(R.drawable.ic_redo), contentDescription = "Redo", tint = if (ui.canRedo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -294,28 +260,19 @@ fun EditorStudioScreen(
                 zoomPxPerSec = ui.timelineZoomPxPerSec,
                 onSeek = onSeek,
                 onSelectClip = onSelectClip,
-                onTrimClip = onTrimClip,
+                onTrimDelta = onTrimDelta,
                 onTrimFinished = onTrimFinished,
                 onZoomChange = onZoomChange,
                 onToggleMute = onToggleMute,
                 onOpenTransition = { onOpenSheet(ActiveSheet.Transition) },
-                modifier = Modifier.fillMaxWidth().height(236.dp),
+                modifier = if (isLandscape) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().height(252.dp),
             )
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding(),
-    ) {
-        // Top Studio Bar
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp)
-                .padding(horizontal = 8.dp),
+            modifier = Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -324,12 +281,7 @@ fun EditorStudioScreen(
                     Icon(painterResource(R.drawable.ic_back), contentDescription = "Back", modifier = Modifier.size(20.dp))
                 }
                 Column {
-                    Text(
-                        text = project.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text(project.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val badgeText = TimecodeFormatter.formatStrategyBadge(ui.losslessReport)
                     val badgeColor = when (ui.losslessReport.strategy) {
                         ExportStrategy.PURE_LOSSLESS -> studio.lossless
@@ -346,53 +298,42 @@ fun EditorStudioScreen(
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 IconButton(onClick = { onOpenSheet(ActiveSheet.Settings) }, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        painterResource(R.drawable.ic_settings),
-                        contentDescription = "Diagnostics",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    Icon(painterResource(R.drawable.ic_settings), contentDescription = "Settings", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                 }
                 Button(
-                    onClick = {
-                        haptic(StudioHaptic.Tap)
-                        onOpenSheet(ActiveSheet.Export)
-                    },
+                    onClick = { haptic(StudioHaptic.Tap); latestTransformEnd(); onOpenSheet(ActiveSheet.Export) },
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.height(48.dp).padding(end = 4.dp),
-                ) {
-                    Text("Export", style = MaterialTheme.typography.labelLargeEmphasized)
-                }
+                ) { Text("Export", style = MaterialTheme.typography.labelLargeEmphasized) }
             }
         }
 
-        if (ui.isBusy) {
+        if (ui.isBusy || ui.aiState.captionRunning) {
             LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        // Adaptive portrait vs landscape studio layout so monitor never collapses to 0dp
         BoxWithConstraints(modifier = Modifier.fillMaxWidth().weight(1f)) {
             val isLandscape = maxWidth > maxHeight && maxHeight < 560.dp
             if (isLandscape) {
                 Row(modifier = Modifier.fillMaxSize()) {
                     monitorBlock(Modifier.weight(1f).fillMaxHeight())
-                    transportAndTimeline(Modifier.weight(1.1f).fillMaxHeight())
+                    transportAndTimeline(Modifier.weight(1.1f).fillMaxHeight(), true)
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
                     monitorBlock(Modifier.fillMaxWidth().weight(1f))
-                    transportAndTimeline(Modifier.fillMaxWidth())
+                    transportAndTimeline(Modifier.fillMaxWidth(), false)
                 }
             }
         }
 
-        // Contextual Material 3 Expressive bottom toolbar
         val actions = if (ui.selectedClipId == null) {
             ToolDockFactory.rootActions(
                 onAddMedia = onAddVideo,
                 onSplit = onSplit,
                 onAudio = { onOpenSheet(ActiveSheet.Audio) },
                 onText = { onOpenSheet(ActiveSheet.Text) },
+                onAiTools = { onOpenSheet(ActiveSheet.AiTools) },
                 onSticker = { onOpenSheet(ActiveSheet.Sticker) },
                 onOverlay = onAddOverlay,
                 onEffects = { onOpenSheet(ActiveSheet.Effects) },
@@ -402,9 +343,13 @@ fun EditorStudioScreen(
             )
         } else {
             ToolDockFactory.clipActions(
+                clip = ui.selectedClip,
                 onSplit = onSplit,
                 onSpeed = { onOpenSheet(ActiveSheet.Speed) },
                 onVolume = { onOpenSheet(ActiveSheet.Audio) },
+                onAiTools = { onOpenSheet(ActiveSheet.AiTools) },
+                onAnimation = { onOpenSheet(ActiveSheet.Animation) },
+                onTransform = { onOpenSheet(ActiveSheet.Transform) },
                 onAdjust = { onOpenSheet(ActiveSheet.Adjust) },
                 onFilters = { onOpenSheet(ActiveSheet.Filters) },
                 onEffects = { onOpenSheet(ActiveSheet.Effects) },

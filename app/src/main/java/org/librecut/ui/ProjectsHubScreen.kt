@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -57,7 +56,6 @@ import org.librecut.R
 import org.librecut.media.ThumbnailExtractor
 import org.librecut.nativecore.ProjectSummary
 import org.librecut.nativecore.TimecodeFormatter
-import org.librecut.ui.theme.EyebrowMonoStyle
 import org.librecut.ui.theme.LocalStudioColors
 import org.librecut.ui.theme.StudioHaptic
 import org.librecut.ui.theme.TabularMonoStyle
@@ -69,7 +67,6 @@ fun ProjectsHubScreen(
     projects: List<ProjectSummary>,
     projectThumbs: Map<String, String>,
     nativeLoaded: Boolean,
-    backendLabel: String,
     onNewProject: () -> Unit,
     onLosslessQuickCut: () -> Unit,
     onOpenProject: (String) -> Unit,
@@ -96,43 +93,21 @@ fun ProjectsHubScreen(
                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(18.dp)
-                                    .background(studio.playhead, RoundedCornerShape(2.dp)),
-                            )
+                            Box(modifier = Modifier.width(3.dp).height(18.dp).background(studio.playhead, RoundedCornerShape(2.dp)))
                         }
                         Text("LibreCut", style = MaterialTheme.typography.headlineSmallEmphasized)
                     }
                 },
                 actions = {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = CircleShape,
-                    ) {
-                        Text(
-                            text = backendLabel,
-                            style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
                     IconButton(onClick = onOpenSettings, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_settings),
-                            contentDescription = "Engine diagnostics",
-                            modifier = Modifier.size(20.dp),
-                        )
+                        Icon(painter = painterResource(R.drawable.ic_settings), contentDescription = "Settings", modifier = Modifier.size(20.dp))
                     }
                 },
             )
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = {
-                    haptic(StudioHaptic.Tap)
-                    onNewProject()
-                },
+                onClick = { haptic(StudioHaptic.Tap); onNewProject() },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 icon = { Icon(painterResource(R.drawable.ic_add), contentDescription = null, modifier = Modifier.size(20.dp)) },
@@ -140,12 +115,7 @@ fun ProjectsHubScreen(
             )
         },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp),
-        ) {
+        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
             if (!nativeLoaded) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
@@ -161,12 +131,9 @@ fun ProjectsHubScreen(
                 }
             }
 
-            // Expressive tonal hero action card for instant zero-reencode Quick Cut
+            // Quiet unslopped tonal hero card for instant zero-reencode cutting
             Card(
-                onClick = {
-                    haptic(StudioHaptic.Tap)
-                    onLosslessQuickCut()
-                },
+                onClick = { haptic(StudioHaptic.Tap); onLosslessQuickCut() },
                 shape = MaterialTheme.shapes.extraLarge,
                 colors = CardDefaults.cardColors(
                     containerColor = studio.losslessContainer,
@@ -180,10 +147,9 @@ fun ProjectsHubScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("ZERO RE-ENCODE", style = EyebrowMonoStyle.copy(color = studio.lossless))
                         Text("Quick lossless cut", style = MaterialTheme.typography.titleLargeEmphasized)
                         Text(
-                            "Trim and join MP4 clips instantly with bit-for-bit quality.",
+                            "Trim and join MP4 clips without re-encoding.",
                             style = MaterialTheme.typography.bodySmall,
                             color = studio.onLosslessContainer.copy(alpha = 0.85f),
                         )
@@ -196,12 +162,7 @@ fun ProjectsHubScreen(
                             .background(studio.lossless.copy(alpha = 0.22f)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_cut),
-                            contentDescription = null,
-                            tint = studio.lossless,
-                            modifier = Modifier.size(22.dp),
-                        )
+                        Icon(painter = painterResource(R.drawable.ic_cut), contentDescription = null, tint = studio.lossless, modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -212,27 +173,16 @@ fun ProjectsHubScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("PROJECTS", style = EyebrowMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
-                Text(
-                    text = "${projects.size} local",
-                    style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
-                )
+                Text("Projects", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${projects.size} local", style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
             }
             Spacer(Modifier.height(10.dp))
 
             when {
-                isLoading -> {
-                    Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        LoadingIndicator()
-                    }
-                }
+                isLoading -> Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { LoadingIndicator() }
                 projects.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.padding(24.dp),
-                        ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(24.dp)) {
                             Box(
                                 modifier = Modifier
                                     .size(72.dp)
@@ -240,24 +190,11 @@ fun ProjectsHubScreen(
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_layers),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(28.dp),
-                                )
+                                Icon(painter = painterResource(R.drawable.ic_layers), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(28.dp))
                             }
                             Text("No projects yet", style = MaterialTheme.typography.titleMediumEmphasized)
-                            Text(
-                                "Start a timeline or pick a video for instant lossless trimming.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FilledTonalButton(
-                                onClick = onLosslessQuickCut,
-                                shapes = ButtonDefaults.shapes(),
-                                modifier = Modifier.height(48.dp),
-                            ) {
+                            Text("Create a timeline or import a video for lossless cutting.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            FilledTonalButton(onClick = onLosslessQuickCut, shapes = ButtonDefaults.shapes(), modifier = Modifier.height(48.dp)) {
                                 Icon(painterResource(R.drawable.ic_add), contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text("Import video")
@@ -294,17 +231,11 @@ fun ProjectsHubScreen(
             title = { Text("Delete project?") },
             text = { Text("Removes \"${target.name}\" from local storage. Source videos stay untouched.") },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        haptic(StudioHaptic.Confirm)
-                        onDeleteProject(target.id)
-                        pendingDelete = null
-                    },
-                ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                TextButton(onClick = { haptic(StudioHaptic.Confirm); onDeleteProject(target.id); pendingDelete = null }) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
             },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
-            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } },
         )
     }
 
@@ -313,25 +244,9 @@ fun ProjectsHubScreen(
         AlertDialog(
             onDismissRequest = { pendingRename = null },
             title = { Text("Rename project") },
-            text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    singleLine = true,
-                    label = { Text("Project name") },
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onRenameProject(target.id, text)
-                        pendingRename = null
-                    },
-                ) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingRename = null }) { Text("Cancel") }
-            },
+            text = { OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true, label = { Text("Project name") }) },
+            confirmButton = { TextButton(onClick = { onRenameProject(target.id, text); pendingRename = null }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { pendingRename = null }) { Text("Cancel") } },
         )
     }
 }
@@ -346,9 +261,7 @@ private fun ProjectExpressiveCard(
 ) {
     var thumb by remember(thumbPath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(thumbPath) {
-        if (!thumbPath.isNullOrBlank()) {
-            thumb = ThumbnailExtractor.getThumbnail(thumbPath, 500_000L, maxEdgePx = 180)
-        }
+        if (!thumbPath.isNullOrBlank()) thumb = ThumbnailExtractor.getThumbnail(thumbPath, 500_000L, maxEdgePx = 180)
     }
 
     Card(
@@ -357,42 +270,20 @@ private fun ProjectExpressiveCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(
-                modifier = Modifier
-                    .size(width = 64.dp, height = 64.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                modifier = Modifier.size(64.dp).clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh),
                 contentAlignment = Alignment.Center,
             ) {
                 val bmp = thumb
                 if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    Image(bitmap = bmp.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 } else {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_play),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    Icon(painter = painterResource(R.drawable.ic_play), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
                 }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = project.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(project.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(TimecodeFormatter.formatTabular(project.durationUs), style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
                     Text(project.aspectRatio, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))

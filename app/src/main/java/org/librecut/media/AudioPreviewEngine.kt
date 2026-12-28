@@ -54,7 +54,8 @@ object AudioAnalysisEngine {
                 val peakBuckets = FloatArray(buckets)
                 // Downsample mono signal at ~4 kHz for compact beat detection (max ~120s = 480k floats = ~1.9 MB).
                 val targetBeatRate = 4000
-                val maxBeatSamples = targetBeatRate * 120
+                val estSec = (durationUs / 1_000_000L).toInt().coerceIn(2, 120)
+                val maxBeatSamples = targetBeatRate * estSec
                 val beatBuf = FloatArray(maxBeatSamples)
                 var beatLen = 0
                 var decimateStep = (sampleRate / targetBeatRate).coerceAtLeast(1)
@@ -114,12 +115,15 @@ object AudioAnalysisEngine {
                                 if (isFloatPcm) {
                                     val floats = ordered.asFloatBuffer()
                                     val frames = floats.remaining() / channels
+                                    val bufDurUs = frames.toDouble() * 1_000_000.0 / sampleRate.toDouble()
                                     for (f in 0 until frames) {
                                         var mono = 0f
                                         for (c in 0 until channels) mono += floats.get(f * channels + c)
                                         mono /= channels
                                         val a = abs(mono)
-                                        if (a > localMax) localMax = a
+                                        val tUs = info.presentationTimeUs.coerceAtLeast(0L).toDouble() + (f.toDouble() / frames.coerceAtLeast(1)) * bufDurUs
+                                        val bi = ((tUs / durationUs.toDouble()) * buckets).toInt().coerceIn(0, buckets - 1)
+                                        if (a > peakBuckets[bi]) peakBuckets[bi] = a
                                         if (beatLen < maxBeatSamples && frameCounter % decimateStep == 0L) {
                                             beatBuf[beatLen++] = mono
                                         }
@@ -128,19 +132,21 @@ object AudioAnalysisEngine {
                                 } else {
                                     val shorts = ordered.asShortBuffer()
                                     val frames = shorts.remaining() / channels
+                                    val bufDurUs = frames.toDouble() * 1_000_000.0 / sampleRate.toDouble()
                                     for (f in 0 until frames) {
                                         var mono = 0f
                                         for (c in 0 until channels) mono += shorts.get(f * channels + c) / 32768f
                                         mono /= channels
                                         val a = abs(mono)
-                                        if (a > localMax) localMax = a
+                                        val tUs = info.presentationTimeUs.coerceAtLeast(0L).toDouble() + (f.toDouble() / frames.coerceAtLeast(1)) * bufDurUs
+                                        val bi = ((tUs / durationUs.toDouble()) * buckets).toInt().coerceIn(0, buckets - 1)
+                                        if (a > peakBuckets[bi]) peakBuckets[bi] = a
                                         if (beatLen < maxBeatSamples && frameCounter % decimateStep == 0L) {
                                             beatBuf[beatLen++] = mono
                                         }
                                         frameCounter++
                                     }
                                 }
-                                peakBuckets[bucketIdx] = localMax
                             }
                             codec.releaseOutputBuffer(outIdx, false)
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true

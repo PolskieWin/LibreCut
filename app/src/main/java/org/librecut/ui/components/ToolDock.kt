@@ -26,6 +26,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.librecut.R
+import org.librecut.nativecore.Clip
 import org.librecut.ui.theme.StudioHaptic
 import org.librecut.ui.theme.rememberHaptics
 
@@ -37,15 +38,8 @@ data class ToolAction(
     val onClick: () -> Unit,
 )
 
-/**
- * Material 3 Expressive bottom toolbar using pill/squircle tonal Surfaces with
- * proper ripples, haptics, and >= 48dp touch targets.
- */
 @Composable
-fun ToolDock(
-    actions: List<ToolAction>,
-    modifier: Modifier = Modifier,
-) {
+fun ToolDock(actions: List<ToolAction>, modifier: Modifier = Modifier) {
     val haptic = rememberHaptics()
     Row(
         modifier = modifier
@@ -59,10 +53,7 @@ fun ToolDock(
     ) {
         actions.forEach { action ->
             Surface(
-                onClick = {
-                    haptic(StudioHaptic.Tap)
-                    action.onClick()
-                },
+                onClick = { haptic(StudioHaptic.Tap); action.onClick() },
                 shape = if (action.isActive) RoundedCornerShape(16.dp) else RoundedCornerShape(12.dp),
                 color = if (action.isActive) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                 contentColor = if (action.isActive) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
@@ -73,18 +64,9 @@ fun ToolDock(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Icon(
-                        painter = painterResource(action.icon),
-                        contentDescription = action.label,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    Icon(painter = painterResource(action.icon), contentDescription = action.label, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = action.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text(text = action.label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -97,6 +79,7 @@ object ToolDockFactory {
         onSplit: () -> Unit,
         onAudio: () -> Unit,
         onText: () -> Unit,
+        onAiTools: () -> Unit,
         onSticker: () -> Unit,
         onOverlay: () -> Unit,
         onEffects: () -> Unit,
@@ -106,20 +89,25 @@ object ToolDockFactory {
     ): List<ToolAction> = listOf(
         ToolAction("media", "Media", R.drawable.ic_add, onClick = onAddMedia),
         ToolAction("split", "Split", R.drawable.ic_split, onClick = onSplit),
+        ToolAction("ai", "AI tools", R.drawable.ic_ai, onClick = onAiTools),
         ToolAction("audio", "Audio", R.drawable.ic_audio, onClick = onAudio),
         ToolAction("text", "Text", R.drawable.ic_text, onClick = onText),
         ToolAction("overlay", "Overlay", R.drawable.ic_layers, onClick = onOverlay),
         ToolAction("effects", "Effects", R.drawable.ic_effects, onClick = onEffects),
         ToolAction("filters", "Filters", R.drawable.ic_filter, onClick = onFilters),
         ToolAction("adjust", "Adjust", R.drawable.ic_tune, onClick = onAdjust),
-        ToolAction("sticker", "Stickers", R.drawable.ic_chroma, onClick = onSticker),
+        ToolAction("sticker", "Badges", R.drawable.ic_chroma, onClick = onSticker),
         ToolAction("canvas", "Ratio", R.drawable.ic_canvas, onClick = onCanvas),
     )
 
     fun clipActions(
+        clip: Clip?,
         onSplit: () -> Unit,
         onSpeed: () -> Unit,
         onVolume: () -> Unit,
+        onAiTools: () -> Unit,
+        onAnimation: () -> Unit,
+        onTransform: () -> Unit,
         onAdjust: () -> Unit,
         onFilters: () -> Unit,
         onEffects: () -> Unit,
@@ -135,17 +123,20 @@ object ToolDockFactory {
     ): List<ToolAction> = listOf(
         ToolAction("back", "Done", R.drawable.ic_back, isActive = true, onClick = onBack),
         ToolAction("split", "Split", R.drawable.ic_split, onClick = onSplit),
-        ToolAction("speed", "Speed", R.drawable.ic_speed, onClick = onSpeed),
-        ToolAction("audio", "Audio", R.drawable.ic_volume, onClick = onVolume),
-        ToolAction("adjust", "Adjust", R.drawable.ic_tune, onClick = onAdjust),
-        ToolAction("filters", "Filters", R.drawable.ic_filter, onClick = onFilters),
-        ToolAction("effects", "Effects", R.drawable.ic_effects, onClick = onEffects),
-        ToolAction("transition", "Transit", R.drawable.ic_transition, onClick = onTransition),
-        ToolAction("mask", "Mask", R.drawable.ic_mask, onClick = onMask),
-        ToolAction("chroma", "Chroma", R.drawable.ic_chroma, onClick = onChroma),
-        ToolAction("keyframe", "Key", R.drawable.ic_keyframe, onClick = onKeyframe),
-        ToolAction("reverse", "Reverse", R.drawable.ic_reverse, onClick = onReverse),
-        ToolAction("freeze", "Freeze", R.drawable.ic_freeze, onClick = onFreeze),
+        ToolAction("ai", "AI tools", R.drawable.ic_ai, isActive = clip?.aiCutoutEnabled == true, onClick = onAiTools),
+        ToolAction("speed", "Speed", R.drawable.ic_speed, isActive = clip != null && kotlin.math.abs(clip.speed.constantRate - 1f) > 0.05f, onClick = onSpeed),
+        ToolAction("audio", "Audio", R.drawable.ic_volume, isActive = clip?.audio?.muted == true, onClick = onVolume),
+        ToolAction("animate", "Animate", R.drawable.ic_animate, isActive = clip?.animation?.isActive == true, onClick = onAnimation),
+        ToolAction("transform", "Transform", R.drawable.ic_rotate, onClick = onTransform),
+        ToolAction("adjust", "Adjust", R.drawable.ic_tune, isActive = clip != null && !clip.colorGrading.isNeutral, onClick = onAdjust),
+        ToolAction("filters", "Filters", R.drawable.ic_filter, isActive = clip?.colorGrading?.lutId?.let { it != "none" } == true, onClick = onFilters),
+        ToolAction("effects", "Effects", R.drawable.ic_effects, isActive = clip?.effect?.effectType?.index?.let { it > 0 } == true, onClick = onEffects),
+        ToolAction("transition", "Transit", R.drawable.ic_transition, isActive = clip?.transitionIn?.transitionType?.index?.let { it > 0 } == true, onClick = onTransition),
+        ToolAction("mask", "Mask", R.drawable.ic_mask, isActive = clip?.mask?.shape?.index?.let { it > 0 } == true, onClick = onMask),
+        ToolAction("chroma", "Chroma", R.drawable.ic_chroma, isActive = clip?.chromaKey?.enabled == true, onClick = onChroma),
+        ToolAction("keyframe", "Key", R.drawable.ic_keyframe, isActive = clip?.keyframes?.isNotEmpty() == true, onClick = onKeyframe),
+        ToolAction("reverse", "Reverse", R.drawable.ic_reverse, isActive = clip?.reversed == true, onClick = onReverse),
+        ToolAction("freeze", "Freeze", R.drawable.ic_freeze, isActive = clip?.isFreezeFrame == true, onClick = onFreeze),
         ToolAction("duplicate", "Copy", R.drawable.ic_duplicate, onClick = onDuplicate),
         ToolAction("delete", "Delete", R.drawable.ic_delete, onClick = onDelete),
     )

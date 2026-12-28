@@ -44,6 +44,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -207,7 +208,9 @@ fun RotaryDial(
         }
     }
 
-    fun pxPerStep() = (widthPx / 2f - 8f) * stepRadians
+    val density = LocalDensity.current
+    val edgePadPx = with(density) { 8.dp.toPx() }
+    fun pxPerStep() = ((widthPx / 2f - edgePadPx) * stepRadians).coerceAtLeast(1f)
 
     Canvas(
         modifier

@@ -117,8 +117,6 @@ impl TrackIndex {
         for (i, s) in self.samples.iter().enumerate() {
             if s.is_keyframe && s.pts_us <= target_us {
                 best = Some(i);
-            } else if s.dts_us > target_us && best.is_some() {
-                break;
             }
         }
         best.or_else(|| self.samples.iter().position(|s| s.is_keyframe))
@@ -161,7 +159,7 @@ impl TrackIndex {
         let e_idx = if snap_to_keyframe && self.media_type == TrackMediaType::Video {
             if end_us >= self.duration_us.saturating_sub(NEAR_KF_TOL_US) {
                 self.samples.len()
-            } else if self.is_near_keyframe(end_us, NEAR_KF_TOL_US) {
+            } else if end_us > NEAR_KF_TOL_US && self.is_near_keyframe(end_us, NEAR_KF_TOL_US) {
                 self.nearest_keyframe(end_us).unwrap_or(self.samples.len())
             } else {
                 self.ceil_keyframe(end_us).unwrap_or(self.samples.len())

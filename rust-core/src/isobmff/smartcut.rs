@@ -82,6 +82,12 @@ fn clip_requires_gpu_render(clip: &Clip) -> Vec<String> {
     if clip.is_freeze_frame {
         reasons.push("Freeze frame active".to_string());
     }
+    if clip.ai_cutout_enabled {
+        reasons.push("AI cutout active".to_string());
+    }
+    if clip.animation.is_active() {
+        reasons.push("Clip animation active".to_string());
+    }
     let a = &clip.audio;
     if a.muted
         || (a.volume - 1.0).abs() > 0.01
@@ -91,6 +97,8 @@ fn clip_requires_gpu_render(clip: &Clip) -> Vec<String> {
         || a.eq_mid_db.abs() > 0.05
         || a.eq_high_db.abs() > 0.05
         || a.voice_fx != VoiceFx::None
+        || a.noise_reduce > 0.01
+        || a.normalize_lufs
     {
         reasons.push("Audio edit active".to_string());
     }
@@ -210,12 +218,12 @@ pub fn plan_smart_cut(project: &Project, media_indices: &HashMap<String, MediaFi
 
         // Split mid-GOP cuts into edge re-encode segments + interior keyframe stream-copy.
         let inner_start_kf = if in_aligned {
-            v.floor_keyframe(in_us).unwrap_or(0)
+            v.nearest_keyframe(in_us).unwrap_or(0)
         } else {
             v.ceil_keyframe(in_us).unwrap_or(v.samples.len())
         };
         let inner_end_kf = if out_aligned {
-            v.ceil_keyframe(out_us).unwrap_or(v.samples.len())
+            v.nearest_keyframe(out_us).unwrap_or(v.samples.len())
         } else {
             v.floor_keyframe(out_us).unwrap_or(0)
         };
