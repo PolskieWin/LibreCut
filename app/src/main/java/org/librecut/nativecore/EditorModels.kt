@@ -246,6 +246,9 @@ data class Clip(
     @SerialName("source_in_us") val sourceInUs: Long = 0L,
     @SerialName("source_out_us") val sourceOutUs: Long = 0L,
     @SerialName("source_duration_us") val sourceDurationUs: Long = 0L,
+    val sourceWidth: Int = 1080,
+    val sourceHeight: Int = 1920,
+    val rotationDeg: Int = 0,
     val reversed: Boolean = false,
     @SerialName("is_freeze_frame") val isFreezeFrame: Boolean = false,
     val transform: Transform = Transform(),
@@ -397,6 +400,13 @@ data class ExportOptions(
     val bitrateMbps: Int = 12,
     val useHevc: Boolean = false,
     val preferLossless: Boolean = true,
+)
+
+@Serializable
+data class ThemePrefs(
+    val darkTheme: Boolean = true,
+    val dynamicColor: Boolean = false,
+    val amoledBlack: Boolean = false,
 )
 
 object TimecodeFormatter {

@@ -158,7 +158,7 @@ impl ColorGrading {
             && self.vignette.abs() < eps
             && self.grain.abs() < eps
             && self.fade.abs() < eps
-            && (self.lut_id.is_none() || self.lut_intensity.abs() < eps)
+            && (self.lut_id.as_deref().unwrap_or("none") == "none" || self.lut_intensity.abs() < eps)
     }
 }
 

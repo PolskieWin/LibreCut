@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
@@ -45,6 +46,9 @@ where
     F: FnOnce(&mut JNIEnv) -> String,
 {
     let result = catch_unwind(AssertUnwindSafe(|| f(env)));
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
     let out = match result {
         Ok(s) => s,
         Err(_) => json_err("Native Rust core panic caught safely"),
@@ -154,14 +158,39 @@ pub extern "system" fn Java_org_librecut_nativecore_NativeCore_losslessConcat<'l
     })
 }
 
+fn media_index_cache() -> &'static Mutex<HashMap<String, (u64, MediaFileIndex)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, MediaFileIndex)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn index_project_media(project: &Project) -> HashMap<String, MediaFileIndex> {
     let mut map = HashMap::new();
+    let cache = media_index_cache();
     for t in &project.tracks {
         for c in &t.clips {
-            if !c.source_path.is_empty() && !map.contains_key(&c.source_path) {
-                if let Ok(idx) = parse_media_index(&c.source_path) {
-                    map.insert(c.source_path.clone(), idx);
+            if c.source_path.is_empty() || map.contains_key(&c.source_path) {
+                continue;
+            }
+            let file_size = std::fs::metadata(&c.source_path).map(|m| m.len()).unwrap_or(0);
+            if file_size == 0 {
+                continue;
+            }
+            if let Ok(guard) = cache.lock() {
+                if let Some((cached_size, idx)) = guard.get(&c.source_path) {
+                    if *cached_size == file_size {
+                        map.insert(c.source_path.clone(), idx.clone());
+                        continue;
+                    }
                 }
+            }
+            if let Ok(idx) = parse_media_index(&c.source_path) {
+                if let Ok(mut guard) = cache.lock() {
+                    if guard.len() > 64 {
+                        guard.clear();
+                    }
+                    guard.insert(c.source_path.clone(), (file_size, idx.clone()));
+                }
+                map.insert(c.source_path.clone(), idx);
             }
         }
     }

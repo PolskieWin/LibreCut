@@ -124,7 +124,7 @@ void main() {
             float scan = 0.92 + 0.08 * sin(uv.y * 420.0);
             col *= scan;
         }
-    } else if (effType == 3) { // Blur
+    } else if (effType == 3 && inten > 0.001) { // Blur
         int rad = max(1, int(inten * 4.0));
         vec3 acc = vec3(0.0);
         float cnt = 0.0;

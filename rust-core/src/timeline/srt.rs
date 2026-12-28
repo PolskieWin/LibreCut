@@ -66,7 +66,8 @@ fn parse_timestamp(s: &str) -> Option<i64> {
     let mut sec_ms = sec_part.split('.');
     let sec: i64 = sec_ms.next()?.parse().ok()?;
     let ms_str = sec_ms.next().unwrap_or("0");
-    let ms: i64 = format!("{:0<3}", &ms_str[..ms_str.len().min(3)]).parse().ok()?;
+    let ms_prefix: String = ms_str.chars().filter(|c| c.is_ascii_digit()).take(3).collect();
+    let ms: i64 = format!("{:0<3}", ms_prefix).parse().ok()?;
     Some((h * 3600 + m * 60 + sec) * 1_000_000 + ms * 1_000)
 }
 

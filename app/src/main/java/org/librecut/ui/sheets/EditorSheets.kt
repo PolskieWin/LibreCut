@@ -1,11 +1,8 @@
 package org.librecut.ui.sheets
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,15 +14,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,13 +35,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import org.librecut.R
 import org.librecut.nativecore.AspectRatio
 import org.librecut.nativecore.AudioConfig
 import org.librecut.nativecore.CanvasBackground
@@ -51,20 +54,26 @@ import org.librecut.nativecore.EffectType
 import org.librecut.nativecore.ExportOptions
 import org.librecut.nativecore.ExportStrategy
 import org.librecut.nativecore.GpuProbeReport
+import org.librecut.nativecore.KeyframeProperty
 import org.librecut.nativecore.LosslessReport
 import org.librecut.nativecore.LutMeta
 import org.librecut.nativecore.MaskConfig
 import org.librecut.nativecore.MaskShape
 import org.librecut.nativecore.SpeedConfig
 import org.librecut.nativecore.TextConfig
+import org.librecut.nativecore.ThemePrefs
+import org.librecut.nativecore.TimecodeFormatter
 import org.librecut.nativecore.Transition
 import org.librecut.nativecore.TransitionType
 import org.librecut.nativecore.VideoEffect
 import org.librecut.nativecore.VoiceFx
 import org.librecut.ui.ActiveSheet
 import org.librecut.ui.EditorUiState
+import org.librecut.ui.theme.EyebrowMonoStyle
 import org.librecut.ui.theme.LocalStudioColors
+import org.librecut.ui.theme.RotaryDial
 import org.librecut.ui.theme.TabularMonoStyle
+import kotlin.math.roundToInt
 
 @Composable
 fun StudioSheetHost(
@@ -77,13 +86,18 @@ fun StudioSheetHost(
     onUpdateMask: (MaskConfig) -> Unit,
     onUpdateChroma: (ChromaKeyConfig) -> Unit,
     onAddText: (TextConfig) -> Unit,
+    onUpdateText: (String, TextConfig) -> Unit,
     onImportSrt: (String) -> Unit,
     onAddSticker: (String, String) -> Unit,
     onUpdateAudio: (AudioConfig) -> Unit,
+    onExtractAudio: () -> Unit,
     onImportAudio: () -> Unit,
+    onAddKeyframe: (KeyframeProperty) -> Unit,
+    onDeleteKeyframe: (String, String) -> Unit,
     onUpdateAspect: (AspectRatio) -> Unit,
     onUpdateBackground: (CanvasBackground) -> Unit,
     onUpdateFps: (Int) -> Unit,
+    onUpdateTheme: (ThemePrefs) -> Unit,
     onStartExport: (ExportOptions) -> Unit,
     onClearExport: () -> Unit,
 ) {
@@ -94,6 +108,7 @@ fun StudioSheetHost(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
@@ -114,14 +129,25 @@ fun StudioSheetHost(
                 ActiveSheet.Transition -> if (clip != null) TransitionSheetBody(clip, onUpdateTransition)
                 ActiveSheet.Mask -> if (clip != null) MaskSheetBody(clip, onUpdateMask)
                 ActiveSheet.Chroma -> if (clip != null) ChromaSheetBody(clip, onUpdateChroma)
-                ActiveSheet.Text -> TextAndSrtSheetBody(onAddText, onImportSrt, onDismiss)
+                ActiveSheet.Text -> TextAndSrtSheetBody(clip?.takeIf { it.text != null }, onAddText, onUpdateText, onImportSrt, onDismiss)
                 ActiveSheet.Sticker -> StickerSheetBody(onAddSticker, onDismiss)
-                ActiveSheet.Audio -> AudioSheetBody(clip, onUpdateAudio, onImportAudio)
+                ActiveSheet.Audio -> AudioSheetBody(clip, onUpdateAudio, onExtractAudio, onImportAudio)
+                ActiveSheet.Keyframe -> if (clip != null) KeyframeSheetBody(clip, onAddKeyframe, onDeleteKeyframe)
                 ActiveSheet.Canvas -> ui.activeProject?.let {
                     CanvasSheetBody(it.aspectRatio, it.background, it.fps, onUpdateAspect, onUpdateBackground, onUpdateFps)
                 }
-                ActiveSheet.Export -> ExportSheetBody(ui.losslessReport, ui.exportState.running, ui.exportState.progress, ui.exportState.status, ui.exportState.result?.displayName, ui.exportState.error, onStartExport, onClearExport)
-                ActiveSheet.Settings -> SettingsSheetBody(ui.gpuReport)
+                ActiveSheet.Export -> ExportSheetBody(
+                    projectFps = ui.activeProject?.fps ?: 30,
+                    report = ui.losslessReport,
+                    running = ui.exportState.running,
+                    progress = ui.exportState.progress,
+                    status = ui.exportState.status,
+                    resultName = ui.exportState.result?.displayName,
+                    error = ui.exportState.error,
+                    onStart = onStartExport,
+                    onClear = onClearExport,
+                )
+                ActiveSheet.Settings -> SettingsSheetBody(ui.gpuReport, ui.themePrefs, onUpdateTheme)
                 ActiveSheet.None -> Unit
             }
         }
@@ -129,15 +155,18 @@ fun StudioSheetHost(
 }
 
 @Composable
-private fun SheetHeader(title: String, trailing: String? = null) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(title, style = MaterialTheme.typography.titleMedium)
-        if (trailing != null) {
-            Text(trailing, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
+private fun SheetHeader(eyebrow: String, title: String, trailing: String? = null) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(eyebrow, style = EyebrowMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, style = MaterialTheme.typography.titleLargeEmphasized)
+            if (trailing != null) {
+                Text(trailing, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.secondary))
+            }
         }
     }
 }
@@ -151,10 +180,7 @@ private fun LabeledSlider(
     onChange: (Float) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(formatted, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurface))
         }
@@ -165,13 +191,13 @@ private fun LabeledSlider(
 @Composable
 private fun SpeedSheetBody(clip: Clip, onUpdate: (SpeedConfig) -> Unit) {
     val sp = clip.speed
-    SheetHeader("Speed", "%.2fx".format(sp.constantRate))
-    LabeledSlider(
-        label = "Rate",
-        value = sp.constantRate,
-        range = 0.25f..8.0f,
-        formatted = "%.2fx".format(sp.constantRate),
-        onChange = { onUpdate(sp.copy(constantRate = it)) },
+    SheetHeader("TIMING", "Speed", "%.2fx".format(sp.constantRate))
+    RotaryDial(
+        value = (sp.constantRate * 10f).roundToInt().coerceIn(2, 80),
+        onValueChange = { onUpdate(sp.copy(constantRate = it / 10f)) },
+        range = 2..80,
+        contentDescription = "Playback speed",
+        majorEvery = 10,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         listOf("normal" to "Normal", "montage" to "Montage", "hero" to "Hero", "bullet" to "Bullet", "jump_cut" to "Jump cut", "flash_in" to "Flash in", "flash_out" to "Flash out").forEach { (id, label) ->
@@ -182,11 +208,7 @@ private fun SpeedSheetBody(clip: Clip, onUpdate: (SpeedConfig) -> Unit) {
             )
         }
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text("Keep audio pitch", style = MaterialTheme.typography.bodyMedium)
         Switch(checked = sp.preservePitch, onCheckedChange = { onUpdate(sp.copy(preservePitch = it)) })
     }
@@ -196,15 +218,26 @@ private fun SpeedSheetBody(clip: Clip, onUpdate: (SpeedConfig) -> Unit) {
 private fun AdjustSheetBody(clip: Clip, onUpdate: (ColorGrading) -> Unit) {
     val g = clip.colorGrading
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text("Color grading", style = MaterialTheme.typography.titleMedium)
+        Column {
+            Text("COLOR", style = EyebrowMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
+            Text("Adjustments", style = MaterialTheme.typography.titleLargeEmphasized)
+        }
         TextButton(onClick = { onUpdate(ColorGrading(lutId = g.lutId, lutIntensity = g.lutIntensity)) }) {
             Text("Reset")
         }
     }
+    Text("Exposure", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    RotaryDial(
+        value = (g.exposure * 100f).roundToInt().coerceIn(-100, 100),
+        onValueChange = { onUpdate(g.copy(exposure = it / 100f)) },
+        range = -100..100,
+        contentDescription = "Exposure",
+        majorEvery = 25,
+    )
     LabeledSlider("Brightness", g.brightness, -1f..1f, "%+.2f".format(g.brightness)) { onUpdate(g.copy(brightness = it)) }
     LabeledSlider("Contrast", g.contrast, -1f..1f, "%+.2f".format(g.contrast)) { onUpdate(g.copy(contrast = it)) }
     LabeledSlider("Saturation", g.saturation, -1f..1f, "%+.2f".format(g.saturation)) { onUpdate(g.copy(saturation = it)) }
-    LabeledSlider("Exposure", g.exposure, -1f..1f, "%+.2f".format(g.exposure)) { onUpdate(g.copy(exposure = it)) }
+    LabeledSlider("Sharpen", g.sharpen, 0f..1f, "%.2f".format(g.sharpen)) { onUpdate(g.copy(sharpen = it)) }
     LabeledSlider("Highlights", g.highlights, -1f..1f, "%+.2f".format(g.highlights)) { onUpdate(g.copy(highlights = it)) }
     LabeledSlider("Shadows", g.shadows, -1f..1f, "%+.2f".format(g.shadows)) { onUpdate(g.copy(shadows = it)) }
     LabeledSlider("Temperature", g.temperature, -1f..1f, "%+.2f".format(g.temperature)) { onUpdate(g.copy(temperature = it)) }
@@ -217,12 +250,19 @@ private fun AdjustSheetBody(clip: Clip, onUpdate: (ColorGrading) -> Unit) {
 @Composable
 private fun FiltersSheetBody(clip: Clip, luts: List<LutMeta>, onUpdate: (ColorGrading) -> Unit) {
     val g = clip.colorGrading
-    SheetHeader("3D LUT filters", "${(g.lutIntensity * 100).toInt()}%")
+    SheetHeader("3D LOOKS", "Filters", "${(g.lutIntensity * 100).toInt()}%")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         luts.forEach { lut ->
             FilterChip(
                 selected = (g.lutId ?: "none") == lut.id,
-                onClick = { onUpdate(g.copy(lutId = lut.id, lutIntensity = if (lut.id == "none") 0f else if (g.lutIntensity < 0.05f) 0.8f else g.lutIntensity)) },
+                onClick = {
+                    onUpdate(
+                        g.copy(
+                            lutId = lut.id,
+                            lutIntensity = if (lut.id == "none") 0f else if (g.lutIntensity < 0.05f) 0.85f else g.lutIntensity,
+                        ),
+                    )
+                },
                 label = { Text(lut.name) },
             )
         }
@@ -235,7 +275,7 @@ private fun FiltersSheetBody(clip: Clip, luts: List<LutMeta>, onUpdate: (ColorGr
 @Composable
 private fun EffectsSheetBody(clip: Clip, onUpdate: (VideoEffect) -> Unit) {
     val e = clip.effect
-    SheetHeader("Video effects", "${(e.intensity * 100).toInt()}%")
+    SheetHeader("SHADERS", "Video effects", "${(e.intensity * 100).toInt()}%")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         EffectType.entries.forEach { type ->
             FilterChip(
@@ -253,7 +293,7 @@ private fun EffectsSheetBody(clip: Clip, onUpdate: (VideoEffect) -> Unit) {
 @Composable
 private fun TransitionSheetBody(clip: Clip, onUpdate: (Transition) -> Unit) {
     val tr = clip.transitionIn
-    SheetHeader("Clip transition", "%.2fs".format(tr.durationUs / 1_000_000f))
+    SheetHeader("CUT", "Transition", "%.2fs".format(tr.durationUs / 1_000_000f))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         TransitionType.entries.forEach { type ->
             FilterChip(
@@ -272,14 +312,10 @@ private fun TransitionSheetBody(clip: Clip, onUpdate: (Transition) -> Unit) {
 @Composable
 private fun MaskSheetBody(clip: Clip, onUpdate: (MaskConfig) -> Unit) {
     val m = clip.mask
-    SheetHeader("Mask")
+    SheetHeader("COMPOSITING", "Mask")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         MaskShape.entries.forEach { shape ->
-            FilterChip(
-                selected = m.shape == shape,
-                onClick = { onUpdate(m.copy(shape = shape)) },
-                label = { Text(shape.label) },
-            )
+            FilterChip(selected = m.shape == shape, onClick = { onUpdate(m.copy(shape = shape)) }, label = { Text(shape.label) })
         }
     }
     LabeledSlider("Feather", m.feather, 0f..0.4f, "%.2f".format(m.feather)) { onUpdate(m.copy(feather = it)) }
@@ -294,7 +330,7 @@ private fun MaskSheetBody(clip: Clip, onUpdate: (MaskConfig) -> Unit) {
 @Composable
 private fun ChromaSheetBody(clip: Clip, onUpdate: (ChromaKeyConfig) -> Unit) {
     val ck = clip.chromaKey
-    SheetHeader("Chroma key")
+    SheetHeader("KEYING", "Chroma key")
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text("Enable key", style = MaterialTheme.typography.bodyMedium)
         Switch(checked = ck.enabled, onCheckedChange = { onUpdate(ck.copy(enabled = it)) })
@@ -309,15 +345,26 @@ private fun ChromaSheetBody(clip: Clip, onUpdate: (ChromaKeyConfig) -> Unit) {
 }
 
 @Composable
-private fun TextAndSrtSheetBody(onAddText: (TextConfig) -> Unit, onImportSrt: (String) -> Unit, onDismiss: () -> Unit) {
-    var text by remember { mutableStateOf("") }
+private fun TextAndSrtSheetBody(
+    editingClip: Clip?,
+    onAddText: (TextConfig) -> Unit,
+    onUpdateText: (String, TextConfig) -> Unit,
+    onImportSrt: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val existing = editingClip?.text
+    var text by remember(editingClip?.id) { mutableStateOf(existing?.text ?: "") }
     var srtMode by remember { mutableStateOf(false) }
-    var sizeSp by remember { mutableFloatStateOf(28f) }
+    var sizeSp by remember(editingClip?.id) { mutableFloatStateOf(existing?.sizeSp ?: 28f) }
+    var textColor by remember(editingClip?.id) { mutableLongStateOf(existing?.colorArgb ?: 0xFFFFFFFFL) }
+    var bgArgb by remember(editingClip?.id) { mutableLongStateOf(existing?.backgroundArgb ?: 0xAA0D0D0FL) }
 
-    SheetHeader(if (srtMode) "Import SRT captions" else "Add text overlay")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(selected = !srtMode, onClick = { srtMode = false }, label = { Text("Text") })
-        FilterChip(selected = srtMode, onClick = { srtMode = true }, label = { Text("SRT import") })
+    SheetHeader("CAPTIONS", if (srtMode) "Import SRT" else if (existing != null) "Edit text" else "Add text")
+    if (existing == null) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !srtMode, onClick = { srtMode = false }, label = { Text("Text") })
+            FilterChip(selected = srtMode, onClick = { srtMode = true }, label = { Text("SRT import") })
+        }
     }
     OutlinedTextField(
         value = text,
@@ -327,64 +374,130 @@ private fun TextAndSrtSheetBody(onAddText: (TextConfig) -> Unit, onImportSrt: (S
         modifier = Modifier.fillMaxWidth(),
     )
     if (!srtMode) {
-        LabeledSlider("Size", sizeSp, 14f..56f, "${sizeSp.toInt()}sp") { sizeSp = it }
+        LabeledSlider("Size", sizeSp, 16f..56f, "${sizeSp.toInt()}sp") { sizeSp = it }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = textColor == 0xFFFFFFFFL, onClick = { textColor = 0xFFFFFFFFL }, label = { Text("White") })
+            FilterChip(selected = textColor == 0xFFE59A3CL, onClick = { textColor = 0xFFE59A3CL }, label = { Text("Amber") })
+            FilterChip(selected = bgArgb != 0L, onClick = { bgArgb = if (bgArgb == 0L) 0xAA0D0D0FL else 0L }, label = { Text("Pill box") })
+        }
     }
     Button(
         onClick = {
             if (text.isNotBlank()) {
-                if (srtMode) onImportSrt(text) else onAddText(TextConfig(text = text.trim(), sizeSp = sizeSp))
+                val cfg = TextConfig(text = text.trim(), sizeSp = sizeSp, colorArgb = textColor, backgroundArgb = bgArgb)
+                when {
+                    srtMode -> onImportSrt(text)
+                    editingClip != null -> onUpdateText(editingClip.id, cfg)
+                    else -> onAddText(cfg)
+                }
                 onDismiss()
             }
         },
-        modifier = Modifier.fillMaxWidth().height(48.dp),
+        shapes = ButtonDefaults.shapes(),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
     ) {
-        Text(if (srtMode) "Import captions" else "Place at playhead")
+        Text(if (srtMode) "Import captions" else if (editingClip != null) "Save caption" else "Place at playhead")
     }
 }
 
 @Composable
 private fun StickerSheetBody(onAddSticker: (String, String) -> Unit, onDismiss: () -> Unit) {
-    SheetHeader("Vector badges")
-    val items = listOf("rec" to "REC", "4k" to "4K", "hdr" to "HDR", "arrow" to "Arrow", "frame" to "Frame", "note" to "Note")
+    SheetHeader("OVERLAYS", "Vector badges")
+    val items = listOf("rec" to "REC", "4k" to "4K", "hdr" to "HDR", "raw" to "RAW", "60fps" to "60 FPS", "mit" to "OPEN")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         items.forEach { (id, label) ->
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .border(1.dp, LocalStudioColors.current.hairline, RoundedCornerShape(10.dp))
-                    .clickable {
-                        onAddSticker(id, label)
-                        onDismiss()
-                    }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-            ) {
-                Text(label, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurface))
-            }
+            AssistChip(
+                onClick = {
+                    onAddSticker(id, label)
+                    onDismiss()
+                },
+                label = { Text(label, style = TabularMonoStyle) },
+            )
         }
     }
 }
 
 @Composable
-private fun AudioSheetBody(clip: Clip?, onUpdate: (AudioConfig) -> Unit, onImportAudio: () -> Unit) {
-    SheetHeader("Audio mixer")
-    OutlinedButton(onClick = onImportAudio, modifier = Modifier.fillMaxWidth().height(48.dp)) {
-        Text("Import audio file")
+private fun AudioSheetBody(
+    clip: Clip?,
+    onUpdate: (AudioConfig) -> Unit,
+    onExtractAudio: () -> Unit,
+    onImportAudio: () -> Unit,
+) {
+    SheetHeader("SOUND", "Audio mixer")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = onImportAudio, modifier = Modifier.weight(1f).height(48.dp)) {
+            Text("Import audio")
+        }
+        if (clip != null && clip.sourcePath.isNotBlank()) {
+            OutlinedButton(onClick = onExtractAudio, modifier = Modifier.weight(1f).height(48.dp)) {
+                Text("Extract audio")
+            }
+        }
     }
     if (clip != null) {
         val a = clip.audio
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Mute clip audio", style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = a.muted, onCheckedChange = { onUpdate(a.copy(muted = it)) })
+        }
         LabeledSlider("Volume", a.volume, 0f..2f, "${(a.volume * 100).toInt()}%") { onUpdate(a.copy(volume = it)) }
+        LabeledSlider("Fade in", a.fadeInUs / 1_000_000f, 0f..3f, "%.1fs".format(a.fadeInUs / 1_000_000f)) {
+            onUpdate(a.copy(fadeInUs = (it * 1_000_000f).toLong()))
+        }
+        LabeledSlider("Fade out", a.fadeOutUs / 1_000_000f, 0f..3f, "%.1fs".format(a.fadeOutUs / 1_000_000f)) {
+            onUpdate(a.copy(fadeOutUs = (it * 1_000_000f).toLong()))
+        }
         LabeledSlider("Low EQ", a.eqLowDb, -12f..12f, "%+.1f dB".format(a.eqLowDb)) { onUpdate(a.copy(eqLowDb = it)) }
         LabeledSlider("Mid EQ", a.eqMidDb, -12f..12f, "%+.1f dB".format(a.eqMidDb)) { onUpdate(a.copy(eqMidDb = it)) }
         LabeledSlider("High EQ", a.eqHighDb, -12f..12f, "%+.1f dB".format(a.eqHighDb)) { onUpdate(a.copy(eqHighDb = it)) }
         Text("Voice FX", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
             VoiceFx.entries.forEach { fx ->
-                FilterChip(
-                    selected = a.voiceFx == fx,
-                    onClick = { onUpdate(a.copy(voiceFx = fx)) },
-                    label = { Text(fx.label) },
+                FilterChip(selected = a.voiceFx == fx, onClick = { onUpdate(a.copy(voiceFx = fx)) }, label = { Text(fx.label) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeyframeSheetBody(
+    clip: Clip,
+    onAddKeyframe: (KeyframeProperty) -> Unit,
+    onDeleteKeyframe: (String, String) -> Unit,
+) {
+    var prop by remember { mutableStateOf(KeyframeProperty.SCALE) }
+    SheetHeader("ANIMATION", "Keyframes", "${clip.keyframes.size}")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        listOf(KeyframeProperty.SCALE, KeyframeProperty.OPACITY, KeyframeProperty.ROTATION, KeyframeProperty.VOLUME, KeyframeProperty.BRIGHTNESS).forEach { p ->
+            FilterChip(selected = prop == p, onClick = { prop = p }, label = { Text(p.name.lowercase().replaceFirstChar { it.uppercase() }) })
+        }
+    }
+    Button(
+        onClick = { onAddKeyframe(prop) },
+        shapes = ButtonDefaults.shapes(),
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+    ) {
+        Text("Add keyframe at playhead")
+    }
+    clip.keyframes.forEach { kf ->
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${kf.property.name.lowercase()} · ${TimecodeFormatter.formatTabular(kf.timeUs)} · %.2f".format(kf.value),
+                    style = TabularMonoStyle,
                 )
+                IconButton(onClick = { onDeleteKeyframe(clip.id, kf.id) }, modifier = Modifier.size(48.dp)) {
+                    Icon(painterResource(R.drawable.ic_delete), contentDescription = "Delete keyframe", modifier = Modifier.size(18.dp))
+                }
             }
         }
     }
@@ -399,7 +512,7 @@ private fun CanvasSheetBody(
     onUpdateBackground: (CanvasBackground) -> Unit,
     onUpdateFps: (Int) -> Unit,
 ) {
-    SheetHeader("Canvas & frame rate")
+    SheetHeader("OUTPUT", "Canvas & frame rate")
     Text("Aspect ratio", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         AspectRatio.entries.forEach { r ->
@@ -422,6 +535,7 @@ private fun CanvasSheetBody(
 
 @Composable
 private fun ExportSheetBody(
+    projectFps: Int,
     report: LosslessReport,
     running: Boolean,
     progress: Float,
@@ -433,30 +547,28 @@ private fun ExportSheetBody(
 ) {
     val studio = LocalStudioColors.current
     var resolution by remember { mutableIntStateOf(1080) }
-    var fps by remember { mutableIntStateOf(30) }
+    var fps by remember(projectFps) { mutableIntStateOf(projectFps) }
+    var bitrateMbps by remember { mutableIntStateOf(12) }
+    var useHevc by remember { mutableStateOf(false) }
     var preferLossless by remember { mutableStateOf(true) }
 
-    SheetHeader("Export video")
+    SheetHeader("RENDER", "Export video")
     val badgeColor = when (report.strategy) {
         ExportStrategy.PURE_LOSSLESS -> studio.lossless
         ExportStrategy.SMART_CUT -> studio.playhead
         ExportStrategy.FULL_GPU_RENDER -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .padding(14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+    Surface(
+        color = if (report.strategy == ExportStrategy.PURE_LOSSLESS) studio.losslessContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(report.summary, style = MaterialTheme.typography.titleSmall, color = badgeColor)
             val detail = report.reasons.firstOrNull() ?: if (report.strategy == ExportStrategy.PURE_LOSSLESS) {
-                "Zero re-encoding. Preserves original quality bit-for-bit."
+                "Zero re-encoding. Preserves original quality and orientation bit-for-bit."
             } else {
-                "Only partial edge GOPs are re-encoded. Middle segments stream-copy."
+                "Partial edge GOPs re-encode via GPU; interior GOPs stream-copy."
             }
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -467,7 +579,7 @@ private fun ExportSheetBody(
         Switch(checked = preferLossless, onCheckedChange = { preferLossless = it })
     }
 
-    if (!preferLossless || report.strategy == ExportStrategy.FULL_GPU_RENDER) {
+    if (!preferLossless || report.strategy != ExportStrategy.PURE_LOSSLESS) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(720, 1080, 2160).forEach { r ->
                 FilterChip(selected = resolution == r, onClick = { resolution = r }, label = { Text("${r}p") })
@@ -478,10 +590,15 @@ private fun ExportSheetBody(
                 FilterChip(selected = fps == f, onClick = { fps = f }, label = { Text("${f}fps") })
             }
         }
+        LabeledSlider("Bitrate", bitrateMbps.toFloat(), 4f..40f, "$bitrateMbps Mbps") { bitrateMbps = it.roundToInt() }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("HEVC (H.265) smaller file", style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = useHevc, onCheckedChange = { useHevc = it })
+        }
     }
 
     if (running) {
-        LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+        LinearWavyProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
         Text(status, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
     } else if (resultName != null) {
         Text("Saved to Movies/LibreCut/$resultName", style = MaterialTheme.typography.bodySmall, color = studio.lossless)
@@ -493,8 +610,9 @@ private fun ExportSheetBody(
             Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
         Button(
-            onClick = { onStart(ExportOptions(resolutionShortEdge = resolution, fps = fps, preferLossless = preferLossless)) },
-            modifier = Modifier.fillMaxWidth().height(48.dp),
+            onClick = { onStart(ExportOptions(resolutionShortEdge = resolution, fps = fps, bitrateMbps = bitrateMbps, useHevc = useHevc, preferLossless = preferLossless)) },
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.fillMaxWidth().height(52.dp),
         ) {
             Text(if (preferLossless && report.strategy == ExportStrategy.PURE_LOSSLESS) "Export lossless" else "Export MP4")
         }
@@ -502,27 +620,40 @@ private fun ExportSheetBody(
 }
 
 @Composable
-private fun SettingsSheetBody(gpu: GpuProbeReport) {
-    SheetHeader("Engine diagnostics")
-    HorizontalDivider(color = LocalStudioColors.current.hairline)
-    DiagnosticRow("Active backend", gpu.selectedBackend.uppercase())
-    DiagnosticRow("Vulkan available", if (gpu.vulkanAvailable) "Yes" else "No")
-    DiagnosticRow("Device", gpu.vulkanDeviceName)
-    DiagnosticRow("Vulkan API", gpu.vulkanApiVersion)
-    DiagnosticRow("Compute queue", if (gpu.hasComputeQueue) "Supported" else "No")
-    DiagnosticRow("Max texture", if (gpu.maxImageDim > 0) "${gpu.maxImageDim}px" else "Auto")
-    DiagnosticRow("Network permission", "None (100% offline)")
-    DiagnosticRow("License", "MIT")
+private fun SettingsSheetBody(
+    gpu: GpuProbeReport,
+    theme: ThemePrefs,
+    onUpdateTheme: (ThemePrefs) -> Unit,
+) {
+    SheetHeader("PREFERENCES", "Appearance & engine")
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text("Dark theme", style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = theme.darkTheme, onCheckedChange = { onUpdateTheme(theme.copy(darkTheme = it)) })
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text("AMOLED true black", style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = theme.amoledBlack, onCheckedChange = { onUpdateTheme(theme.copy(amoledBlack = it)) })
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text("Dynamic wallpaper color", style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = theme.dynamicColor, onCheckedChange = { onUpdateTheme(theme.copy(dynamicColor = it)) })
+    }
     Spacer(Modifier.height(4.dp))
-    Text(gpu.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text("ENGINE", style = EyebrowMonoStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            DiagnosticRow("Active renderer", "GLES 3.0")
+            DiagnosticRow("Vulkan 1.1 probe", if (gpu.vulkanAvailable) "Detected (${gpu.vulkanApiVersion})" else "Unavailable")
+            DiagnosticRow("GPU device", gpu.vulkanDeviceName)
+            DiagnosticRow("Network permission", "None (100% offline)")
+            DiagnosticRow("License", "MIT")
+        }
+    }
 }
 
 @Composable
 private fun DiagnosticRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(12.dp))
         Text(value, style = TabularMonoStyle.copy(color = MaterialTheme.colorScheme.onSurface))

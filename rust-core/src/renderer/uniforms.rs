@@ -3,8 +3,8 @@
 
 use crate::timeline::evaluator::EvaluatedLayer;
 
-/// 7 vec4 slots (28 floats) matching `shaders/vulkan/composite.comp` and GLES `composite.frag`.
-pub fn pack_composite_uniforms(layer: &EvaluatedLayer, time_sec: f32) -> [f32; 28] {
+/// 8 vec4 slots (32 floats = 128 bytes) matching `shaders/vulkan/composite.comp` and GLES `composite.frag`.
+pub fn pack_composite_uniforms(layer: &EvaluatedLayer, time_sec: f32) -> [f32; 32] {
     let g = &layer.color_grading;
     let m = &layer.mask;
     let ck = &layer.chroma_key;
@@ -44,5 +44,10 @@ pub fn pack_composite_uniforms(layer: &EvaluatedLayer, time_sec: f32) -> [f32; 2
         ck.similarity,
         ck.smoothness,
         ck.spill,
+        // vec4 u_keyRgb
+        ck.r,
+        ck.g,
+        ck.b,
+        layer.transform.blend_mode.index() as f32,
     ]
 }

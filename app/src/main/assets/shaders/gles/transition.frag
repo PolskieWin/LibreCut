@@ -37,11 +37,11 @@ void main() {
         vec2 zB = clamp((vUv - 0.5) / (1.4 - ep * 0.4) + 0.5, 0.0, 1.0);
         fragColor = mix(texture(uFromTex, zA), texture(uToTex, zB), ep);
     } else if (uTransitionType == 10) {
-        fragColor = mix(a, b, smoothstep(ep - 0.02, ep + 0.02, 1.0 - vUv.x));
+        fragColor = mix(a, b, 1.0 - smoothstep(ep - 0.02, ep + 0.02, 1.0 - vUv.x));
     } else if (uTransitionType == 11) {
-        fragColor = mix(a, b, smoothstep(ep - 0.02, ep + 0.02, vUv.x));
+        fragColor = mix(a, b, 1.0 - smoothstep(ep - 0.02, ep + 0.02, vUv.x));
     } else if (uTransitionType == 12) {
-        fragColor = mix(a, b, smoothstep(ep - 0.08, ep + 0.08, distance(vUv, vec2(0.5)) * 1.414));
+        fragColor = mix(a, b, 1.0 - smoothstep(ep - 0.08, ep + 0.08, distance(vUv, vec2(0.5)) * 1.414));
     } else if (uTransitionType == 13) {
         float n = fract(sin(floor(vUv.y * 24.0) * 91.7 + p * 43.1) * 43758.5);
         fragColor = n < p ? b : a;

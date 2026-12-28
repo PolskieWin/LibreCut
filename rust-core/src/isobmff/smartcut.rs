@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::timeline::model::{Clip, EffectType, MaskShape, Project, TrackKind, TransitionType};
+use crate::timeline::model::{Clip, EffectType, MaskShape, Project, TrackKind, TransitionType, VoiceFx};
 
 use super::index::{can_lossless_concat, MediaFileIndex};
 
@@ -79,6 +79,21 @@ fn clip_requires_gpu_render(clip: &Clip) -> Vec<String> {
     if clip.reversed {
         reasons.push("Reversed clip active".to_string());
     }
+    if clip.is_freeze_frame {
+        reasons.push("Freeze frame active".to_string());
+    }
+    let a = &clip.audio;
+    if a.muted
+        || (a.volume - 1.0).abs() > 0.01
+        || a.fade_in_us > 0
+        || a.fade_out_us > 0
+        || a.eq_low_db.abs() > 0.05
+        || a.eq_mid_db.abs() > 0.05
+        || a.eq_high_db.abs() > 0.05
+        || a.voice_fx != VoiceFx::None
+    {
+        reasons.push("Audio edit active".to_string());
+    }
     if clip.transition_in.transition_type != TransitionType::None
         && clip.transition_in.duration_us > 0
     {
@@ -119,7 +134,8 @@ pub fn plan_smart_cut(project: &Project, media_indices: &HashMap<String, MediaFi
             TrackKind::Overlay => reasons.push("Overlay/PiP track active".to_string()),
             TrackKind::Text => reasons.push("Text/caption track active".to_string()),
             TrackKind::Sticker => reasons.push("Sticker track active".to_string()),
-            TrackKind::MainVideo | TrackKind::Audio => {}
+            TrackKind::Audio => reasons.push("Extra audio track active".to_string()),
+            TrackKind::MainVideo => {}
         }
     }
 

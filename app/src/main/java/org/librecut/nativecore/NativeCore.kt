@@ -65,10 +65,14 @@ object NativeCore {
     }
 
     fun safeAnalyzeLossless(project: Project): LosslessReport {
-        if (!isLoaded) return LosslessReport(summary = "GPU render")
+        if (!isLoaded) return LosslessReport(summary = "GPU render", reasons = listOf("Native core unavailable"))
         return runCatching {
             val payload = json.encodeToString(project)
-            json.decodeFromString<LosslessReport>(analyzeLossless(payload))
+            val raw = analyzeLossless(payload)
+            if (raw.contains("\"error\"")) {
+                return LosslessReport(summary = "GPU render", reasons = listOf("Analysis unavailable"))
+            }
+            json.decodeFromString<LosslessReport>(raw)
         }.getOrDefault(LosslessReport(summary = "GPU render"))
     }
 
@@ -76,7 +80,11 @@ object NativeCore {
         if (!isLoaded) return CutPlan(reencodeReasons = listOf("Native core unavailable"))
         return runCatching {
             val payload = json.encodeToString(project)
-            json.decodeFromString<CutPlan>(planSmartCut(payload))
+            val raw = planSmartCut(payload)
+            if (raw.contains("\"error\"")) {
+                return CutPlan(reencodeReasons = listOf("Smart Cut analysis returned error"))
+            }
+            json.decodeFromString<CutPlan>(raw)
         }.getOrDefault(CutPlan(reencodeReasons = listOf("Smart Cut analysis failed")))
     }
 

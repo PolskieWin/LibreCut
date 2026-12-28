@@ -41,6 +41,10 @@ mod tests {
 
     /// Writes a spec-valid MP4 with 1 video track (avc1) + 1 audio track (mp4a), deterministic sample payloads.
     fn write_synthetic_mp4(path: &PathBuf, video_frames: usize, gop_size: usize, fps: u32, payload_tag: u8) {
+        write_synthetic_mp4_rotated(path, video_frames, gop_size, fps, payload_tag, false);
+    }
+
+    fn write_synthetic_mp4_rotated(path: &PathBuf, video_frames: usize, gop_size: usize, fps: u32, payload_tag: u8, rotate_90: bool) {
         let v_timescale = 90_000u32;
         let v_delta = v_timescale / fps;
         let a_timescale = 48_000u32;
@@ -96,7 +100,15 @@ mod tests {
             v_tkhd.extend_from_slice(&0u32.to_be_bytes());
             v_tkhd.extend_from_slice(&(dur_ms as u32).to_be_bytes());
             v_tkhd.extend_from_slice(&[0u8; 16]);
-            v_tkhd.extend_from_slice(&mat);
+            let mut v_mat = mat;
+            if rotate_90 {
+                // 90-degree clockwise rotation matrix (a=0, b=+1.0, c=-1.0, d=0)
+                v_mat[0..4].copy_from_slice(&0i32.to_be_bytes());
+                v_mat[4..8].copy_from_slice(&0x00010000i32.to_be_bytes());
+                v_mat[12..16].copy_from_slice(&(-0x00010000i32).to_be_bytes());
+                v_mat[16..20].copy_from_slice(&0i32.to_be_bytes());
+            }
+            v_tkhd.extend_from_slice(&v_mat);
             v_tkhd.extend_from_slice(&(1080u32 << 16).to_be_bytes());
             v_tkhd.extend_from_slice(&(1920u32 << 16).to_be_bytes());
 
@@ -401,11 +413,11 @@ mod tests {
         let mapped = timeline_to_source_offset_us(4_000_000, &sp, eff_d / 2);
         assert!(mapped > 0 && mapped < 4_000_000);
 
-        // Scene evaluator + uniforms
+        // Scene evaluator + 32-float uniforms (8 vec4 matching composite.comp)
         let scene = evaluate_scene(&s.project, 500_000);
         assert_eq!(scene.video_layers.len(), 1);
         let u = pack_composite_uniforms(&scene.video_layers[0], 0.5);
-        assert_eq!(u.len(), 28);
+        assert_eq!(u.len(), 32);
 
         // Atomic storage roundtrip
         save_project_atomic(&dir, &s.project).unwrap();
@@ -452,5 +464,56 @@ mod tests {
 
         let probe = probe_gpu_backend();
         assert!(!probe.reason.is_empty());
+
+        // UTF-8 safe SRT timestamp parsing (must not panic)
+        let utf8_srt = "1\n00:00:01,é00 --> 00:00:02,000\nSafe\n";
+        let _ = parse_srt(utf8_srt);
+    }
+
+    #[test]
+    fn test_rotation_matrix_preserved_and_nearest_keyframe_and_lut_none() {
+        let dir = test_temp_dir("rot_and_kf");
+        let src = dir.join("portrait.mp4");
+        let dst = dir.join("portrait_cut.mp4");
+        write_synthetic_mp4_rotated(&src, 120, 30, 30, 0x55, true);
+
+        let src_idx = parse_media_index(&src).unwrap();
+        assert_eq!(src_idx.primary_video().unwrap().rotation_deg, 90);
+
+        // Cut slightly BEFORE keyframe at 1.0s (0.97s) -> must snap to 1.0s (frame 30), NOT 0.0s!
+        let stats = lossless_cut_mp4(
+            &src,
+            &dst,
+            &[TimeRangeUs { start_us: 970_000, end_us: 3_020_000 }],
+            true,
+        )
+        .unwrap();
+        assert_eq!(stats.video_samples_copied, 60);
+
+        let cut_idx = parse_media_index(&dst).unwrap();
+        assert_eq!(cut_idx.primary_video().unwrap().rotation_deg, 90);
+
+        // lut_id = Some("none") with non-zero intensity must still be neutral (eligible for lossless)
+        let mut session = EditorSession::new(Project::new("p_lut".into(), "Lut".into(), 1));
+        let cid = session
+            .add_media_clip(TrackKind::MainVideo, "u".into(), src.to_string_lossy().into_owned(), "p.mp4".into(), 4_000_000, 0, 2)
+            .unwrap();
+        let mut g = session.project.tracks[0].clips[0].color_grading.clone();
+        g.lut_id = Some("none".to_string());
+        g.lut_intensity = 0.8;
+        assert!(g.is_neutral());
+        session.update_color_grading(&cid, g, 3).unwrap();
+
+        let mut map = HashMap::new();
+        map.insert(src.to_string_lossy().into_owned(), src_idx);
+        assert_eq!(plan_smart_cut(&session.project, &map).strategy, ExportStrategy::PureLossless);
+
+        // Extra audio track must force FullGpuRender so audio is never silently dropped
+        session
+            .add_media_clip(TrackKind::Audio, "au".into(), "music.mp3".into(), "music.mp3".into(), 2_000_000, 0, 4)
+            .unwrap();
+        assert_eq!(plan_smart_cut(&session.project, &map).strategy, ExportStrategy::FullGpuRender);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

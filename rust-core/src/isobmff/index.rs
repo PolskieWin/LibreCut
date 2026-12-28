@@ -52,6 +52,9 @@ pub struct TrackIndex {
     pub duration_us: i64,
     pub width: u32,
     pub height: u32,
+    pub rotation_deg: i32,
+    #[serde(skip, default = "default_identity_matrix")]
+    pub tkhd_matrix: [u8; 36],
     pub codec_fourcc: String,
     #[serde(skip)]
     pub raw_stsd: Vec<u8>,
@@ -77,7 +80,38 @@ pub struct MediaFileIndex {
     pub tracks: Vec<TrackIndex>,
 }
 
+fn default_identity_matrix() -> [u8; 36] {
+    let mut m = [0u8; 36];
+    m[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+    m[16..20].copy_from_slice(&0x00010000u32.to_be_bytes());
+    m[32..36].copy_from_slice(&0x40000000u32.to_be_bytes());
+    m
+}
+
+fn matrix_rotation_deg(m: &[u8; 36]) -> i32 {
+    let a = i32::from_be_bytes([m[0], m[1], m[2], m[3]]);
+    let b = i32::from_be_bytes([m[4], m[5], m[6], m[7]]);
+    if a == 0 && b > 0 {
+        90
+    } else if a < 0 && b == 0 {
+        180
+    } else if a == 0 && b < 0 {
+        270
+    } else {
+        0
+    }
+}
+
 impl TrackIndex {
+    pub fn nearest_keyframe(&self, target_us: i64) -> Option<usize> {
+        self.samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_keyframe)
+            .min_by_key(|(_, s)| (s.pts_us - target_us).abs())
+            .map(|(i, _)| i)
+    }
+
     pub fn floor_keyframe(&self, target_us: i64) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (i, s) in self.samples.iter().enumerate() {
@@ -111,8 +145,13 @@ impl TrackIndex {
         if self.samples.is_empty() {
             return (0, 0);
         }
+        const NEAR_KF_TOL_US: i64 = 40_000;
         let s_idx = if snap_to_keyframe && self.media_type == TrackMediaType::Video {
-            self.floor_keyframe(start_us).unwrap_or(0)
+            if self.is_near_keyframe(start_us, NEAR_KF_TOL_US) {
+                self.nearest_keyframe(start_us).unwrap_or(0)
+            } else {
+                self.floor_keyframe(start_us).unwrap_or(0)
+            }
         } else {
             self.samples
                 .iter()
@@ -120,7 +159,13 @@ impl TrackIndex {
                 .unwrap_or(0)
         };
         let e_idx = if snap_to_keyframe && self.media_type == TrackMediaType::Video {
-            self.ceil_keyframe(end_us).unwrap_or(self.samples.len())
+            if end_us >= self.duration_us.saturating_sub(NEAR_KF_TOL_US) {
+                self.samples.len()
+            } else if self.is_near_keyframe(end_us, NEAR_KF_TOL_US) {
+                self.nearest_keyframe(end_us).unwrap_or(self.samples.len())
+            } else {
+                self.ceil_keyframe(end_us).unwrap_or(self.samples.len())
+            }
         } else {
             self.samples
                 .iter()
@@ -248,11 +293,16 @@ fn parse_mvhd(moov: &[u8]) -> Option<(u32, i64)> {
 fn parse_trak(trak: &[u8]) -> Option<TrackIndex> {
     let tkhd = find_first_box_in_slice(trak, *b"tkhd")?;
     let tkhd_ver = *tkhd.first()?;
-    let (track_id, width_off) = if tkhd_ver == 1 {
-        (read_u32_be(tkhd, 20)?, 88usize)
+    let (track_id, matrix_off, width_off) = if tkhd_ver == 1 {
+        (read_u32_be(tkhd, 20)?, 52usize, 88usize)
     } else {
-        (read_u32_be(tkhd, 12)?, 76usize)
+        (read_u32_be(tkhd, 12)?, 40usize, 76usize)
     };
+    let mut tkhd_matrix = default_identity_matrix();
+    if let Some(m) = tkhd.get(matrix_off..matrix_off + 36) {
+        tkhd_matrix.copy_from_slice(m);
+    }
+    let rotation_deg = matrix_rotation_deg(&tkhd_matrix);
     let width = read_u32_be(tkhd, width_off).unwrap_or(0) >> 16;
     let height = read_u32_be(tkhd, width_off + 4).unwrap_or(0) >> 16;
 
@@ -372,6 +422,8 @@ fn parse_trak(trak: &[u8]) -> Option<TrackIndex> {
         duration_us,
         width,
         height,
+        rotation_deg,
+        tkhd_matrix,
         codec_fourcc,
         raw_stsd,
         raw_stsd_hash,
@@ -387,6 +439,14 @@ fn parse_trak(trak: &[u8]) -> Option<TrackIndex> {
 fn parse_stsz(b: &[u8]) -> Option<Vec<u32>> {
     let default_size = read_u32_be(b, 4)?;
     let count = read_u32_be(b, 8)? as usize;
+    if default_size == 0 {
+        let max_entries = b.len().saturating_sub(12) / 4;
+        if count > max_entries {
+            return None;
+        }
+    } else if count > 10_000_000 {
+        return None;
+    }
     let mut out = Vec::with_capacity(count);
     if default_size != 0 {
         out.resize(count, default_size);
@@ -468,6 +528,10 @@ fn parse_stss(stss: Option<&[u8]>, sample_count: usize, media_type: TrackMediaTy
 
 fn parse_stco(b: &[u8]) -> Option<Vec<u64>> {
     let count = read_u32_be(b, 4)? as usize;
+    let max_entries = b.len().saturating_sub(8) / 4;
+    if count > max_entries {
+        return None;
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         out.push(read_u32_be(b, 8 + i * 4)? as u64);
@@ -477,6 +541,10 @@ fn parse_stco(b: &[u8]) -> Option<Vec<u64>> {
 
 fn parse_co64(b: &[u8]) -> Option<Vec<u64>> {
     let count = read_u32_be(b, 4)? as usize;
+    let max_entries = b.len().saturating_sub(8) / 8;
+    if count > max_entries {
+        return None;
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         out.push(read_u64_be(b, 8 + i * 8)?);
@@ -486,6 +554,10 @@ fn parse_co64(b: &[u8]) -> Option<Vec<u64>> {
 
 fn parse_stsc(b: &[u8]) -> Option<Vec<(u32, u32)>> {
     let count = read_u32_be(b, 4)? as usize;
+    let max_entries = b.len().saturating_sub(8) / 12;
+    if count > max_entries {
+        return None;
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let base = 8 + i * 12;
@@ -521,8 +593,8 @@ fn compute_sample_offsets(
             sample_idx += 1;
         }
     }
-    while offsets.len() < stsz_sizes.len() {
-        offsets.push(0);
+    if offsets.len() < stsz_sizes.len() {
+        return None;
     }
     Some(offsets)
 }
@@ -569,6 +641,14 @@ pub fn can_lossless_concat(indices: &[MediaFileIndex]) -> Result<(), String> {
                 first_v.timescale,
                 i + 1,
                 v.timescale
+            ));
+        }
+        if v.tkhd_matrix != first_v.tkhd_matrix {
+            return Err(format!(
+                "Video rotation matrix mismatch between clip 1 ({}°) and clip {} ({}°)",
+                first_v.rotation_deg,
+                i + 1,
+                v.rotation_deg
             ));
         }
         if v.raw_stsd_hash != first_v.raw_stsd_hash {

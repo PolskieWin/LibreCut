@@ -191,16 +191,21 @@ fn write_fast_start_mp4<Q: AsRef<Path>>(
         .flat_map(|t| t.samples.iter())
         .map(|s| s.size as u64)
         .sum();
-    let use_co64 = (mdat_payload_size + ftyp_box.len() as u64 + 1024 * 1024) > u32::MAX as u64;
     let mdat_header_len: u64 = if mdat_payload_size + 8 > u32::MAX as u64 { 16 } else { 8 };
 
-    // First pass builds moov with placeholder zero offsets so we know exact moov size.
+    // First pass builds moov with placeholder zero offsets so we know exact moov size before deciding stco vs co64.
     let placeholder_offsets: Vec<Vec<u64>> = tracks
         .iter()
         .map(|t| vec![0u64; t.samples.len()])
         .collect();
     let mvhd_timescale = sources[0].mvhd_timescale.max(1000);
-    let moov_placeholder = build_moov(tracks, &placeholder_offsets, mvhd_timescale, use_co64);
+    let moov_stco_probe = build_moov(tracks, &placeholder_offsets, mvhd_timescale, false);
+    let use_co64 = (ftyp_box.len() as u64 + moov_stco_probe.len() as u64 + mdat_header_len + mdat_payload_size) > u32::MAX as u64;
+    let moov_placeholder = if use_co64 {
+        build_moov(tracks, &placeholder_offsets, mvhd_timescale, true)
+    } else {
+        moov_stco_probe
+    };
     let mdat_payload_start = ftyp_box.len() as u64 + moov_placeholder.len() as u64 + mdat_header_len;
 
     // Assign final absolute file offsets for every sample written sequentially per track.
@@ -216,7 +221,9 @@ fn write_fast_start_mp4<Q: AsRef<Path>>(
     }
 
     let moov_final = build_moov(tracks, &final_offsets, mvhd_timescale, use_co64);
-    debug_assert_eq!(moov_placeholder.len(), moov_final.len());
+    if moov_placeholder.len() != moov_final.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "moov size mismatch during fast-start offset patch"));
+    }
 
     let out_file = File::create(&dst_path)?;
     let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
@@ -322,18 +329,26 @@ fn build_moov(
 }
 
 fn build_mvhd(timescale: u32, duration: u64, next_track_id: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(96);
-    b.extend_from_slice(&0u32.to_be_bytes()); // creation time
-    b.extend_from_slice(&0u32.to_be_bytes()); // modification time
-    b.extend_from_slice(&timescale.to_be_bytes());
-    b.extend_from_slice(&(duration.min(u32::MAX as u64) as u32).to_be_bytes());
+    let use_v1 = duration > u32::MAX as u64;
+    let mut b = Vec::with_capacity(if use_v1 { 108 } else { 96 });
+    if use_v1 {
+        b.extend_from_slice(&0u64.to_be_bytes()); // creation time
+        b.extend_from_slice(&0u64.to_be_bytes()); // modification time
+        b.extend_from_slice(&timescale.to_be_bytes());
+        b.extend_from_slice(&duration.to_be_bytes());
+    } else {
+        b.extend_from_slice(&0u32.to_be_bytes()); // creation time
+        b.extend_from_slice(&0u32.to_be_bytes()); // modification time
+        b.extend_from_slice(&timescale.to_be_bytes());
+        b.extend_from_slice(&(duration as u32).to_be_bytes());
+    }
     b.extend_from_slice(&0x00010000u32.to_be_bytes()); // rate 1.0
     b.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
     b.extend_from_slice(&[0u8; 10]); // reserved
     b.extend_from_slice(&identity_matrix());
     b.extend_from_slice(&[0u8; 24]); // pre_defined
     b.extend_from_slice(&next_track_id.to_be_bytes());
-    write_full_box(b"mvhd", 0, 0, &b)
+    write_full_box(b"mvhd", if use_v1 { 1 } else { 0 }, 0, &b)
 }
 
 fn build_trak(
@@ -351,30 +366,48 @@ fn build_trak(
 }
 
 fn build_tkhd(meta: &TrackIndex, track_id: u32, duration: u64) -> Vec<u8> {
-    let mut b = Vec::with_capacity(80);
-    b.extend_from_slice(&0u32.to_be_bytes()); // creation
-    b.extend_from_slice(&0u32.to_be_bytes()); // modification
-    b.extend_from_slice(&track_id.to_be_bytes());
-    b.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    b.extend_from_slice(&(duration.min(u32::MAX as u64) as u32).to_be_bytes());
+    let use_v1 = duration > u32::MAX as u64;
+    let mut b = Vec::with_capacity(if use_v1 { 92 } else { 80 });
+    if use_v1 {
+        b.extend_from_slice(&0u64.to_be_bytes()); // creation
+        b.extend_from_slice(&0u64.to_be_bytes()); // modification
+        b.extend_from_slice(&track_id.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes()); // reserved
+        b.extend_from_slice(&duration.to_be_bytes());
+    } else {
+        b.extend_from_slice(&0u32.to_be_bytes()); // creation
+        b.extend_from_slice(&0u32.to_be_bytes()); // modification
+        b.extend_from_slice(&track_id.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes()); // reserved
+        b.extend_from_slice(&(duration as u32).to_be_bytes());
+    }
     b.extend_from_slice(&[0u8; 8]); // reserved
     b.extend_from_slice(&0u16.to_be_bytes()); // layer
     b.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
     let vol: u16 = if meta.media_type == TrackMediaType::Audio { 0x0100 } else { 0 };
     b.extend_from_slice(&vol.to_be_bytes());
     b.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    b.extend_from_slice(&identity_matrix());
+    // Preserve original display/rotation matrix so portrait phone videos stay upright.
+    b.extend_from_slice(&meta.tkhd_matrix);
     b.extend_from_slice(&(meta.width << 16).to_be_bytes());
     b.extend_from_slice(&(meta.height << 16).to_be_bytes());
-    write_full_box(b"tkhd", 0, 0x03, &b)
+    write_full_box(b"tkhd", if use_v1 { 1 } else { 0 }, 0x03, &b)
 }
 
 fn build_mdia(t: &OutputTrack, mdhd_duration: u64, offsets: &[u64], use_co64: bool) -> Vec<u8> {
-    let mut mdhd = Vec::with_capacity(20);
-    mdhd.extend_from_slice(&0u32.to_be_bytes());
-    mdhd.extend_from_slice(&0u32.to_be_bytes());
-    mdhd.extend_from_slice(&t.meta.timescale.to_be_bytes());
-    mdhd.extend_from_slice(&(mdhd_duration.min(u32::MAX as u64) as u32).to_be_bytes());
+    let use_v1 = mdhd_duration > u32::MAX as u64;
+    let mut mdhd = Vec::with_capacity(if use_v1 { 32 } else { 20 });
+    if use_v1 {
+        mdhd.extend_from_slice(&0u64.to_be_bytes());
+        mdhd.extend_from_slice(&0u64.to_be_bytes());
+        mdhd.extend_from_slice(&t.meta.timescale.to_be_bytes());
+        mdhd.extend_from_slice(&mdhd_duration.to_be_bytes());
+    } else {
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&t.meta.timescale.to_be_bytes());
+        mdhd.extend_from_slice(&(mdhd_duration as u32).to_be_bytes());
+    }
     mdhd.extend_from_slice(&t.meta.language);
     mdhd.extend_from_slice(&0u16.to_be_bytes());
 
@@ -417,7 +450,7 @@ fn build_mdia(t: &OutputTrack, mdhd_duration: u64, offsets: &[u64], use_co64: bo
     minf_payload.extend_from_slice(&build_stbl(t, offsets, use_co64));
 
     let mut mdia_payload = Vec::new();
-    mdia_payload.extend_from_slice(&write_full_box(b"mdhd", 0, 0, &mdhd));
+    mdia_payload.extend_from_slice(&write_full_box(b"mdhd", if use_v1 { 1 } else { 0 }, 0, &mdhd));
     mdia_payload.extend_from_slice(&write_full_box(b"hdlr", 0, 0, &hdlr));
     mdia_payload.extend_from_slice(&write_box(b"minf", &minf_payload));
     write_box(b"mdia", &mdia_payload)

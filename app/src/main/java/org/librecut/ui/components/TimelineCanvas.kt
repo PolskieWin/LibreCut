@@ -1,9 +1,12 @@
 package org.librecut.ui.components
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -22,10 +25,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,29 +42,35 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import org.librecut.R
+import org.librecut.media.ThumbnailExtractor
 import org.librecut.nativecore.Clip
 import org.librecut.nativecore.Project
 import org.librecut.nativecore.TimecodeFormatter
 import org.librecut.nativecore.TrackKind
 import org.librecut.nativecore.TransitionType
 import org.librecut.ui.theme.LocalStudioColors
+import org.librecut.ui.theme.StudioHaptic
 import org.librecut.ui.theme.TabularMonoStyle
+import org.librecut.ui.theme.rememberHaptics
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Multi-track pinch-zoom CapCut-style timeline with:
- * - Timecode ruler (tabular mono)
- * - Main Video track with emerald lossless-eligibility rail & transition indicators
- * - Overlay, Text, Sticker, and Audio waveform tracks with beat-marker ticks
- * - Centered Film Amber razor playhead
+ * Multi-track CapCut timeline with:
+ * - Real video filmstrip thumbnails inside video/overlay clips
+ * - Draggable left/right trim handles on the selected clip
+ * - Drag-to-scrub playhead + automatic horizontal scroll follow during playback
+ * - Vertical scroll so all 5 tracks fit cleanly without clipping Audio
+ * - >= 48dp touch targets on track mute headers & transition chips
  */
 @Composable
 fun TimelineCanvas(
@@ -64,9 +79,12 @@ fun TimelineCanvas(
     eligibleLosslessIds: Set<String>,
     waveforms: Map<String, List<Float>>,
     playheadUs: Long,
+    isPlaying: Boolean,
     zoomPxPerSec: Float,
     onSeek: (Long) -> Unit,
     onSelectClip: (String?) -> Unit,
+    onTrimClip: (String, Long, Long) -> Unit,
+    onTrimFinished: () -> Unit,
     onZoomChange: (Float) -> Unit,
     onToggleMute: (String) -> Unit,
     onOpenTransition: (String) -> Unit,
@@ -74,10 +92,24 @@ fun TimelineCanvas(
 ) {
     val studio = LocalStudioColors.current
     val density = LocalDensity.current
+    val haptic = rememberHaptics()
     val totalDurSec = max(10f, (project.totalDurationUs / 1_000_000f) + 4f)
     val contentWidthDp = with(density) { (totalDurSec * zoomPxPerSec).toDp() }
-    val scrollState = rememberScrollState()
+    val hScroll = rememberScrollState()
+    val vScroll = rememberScrollState()
     val leadPadDp = 16.dp
+    val leadPx = with(density) { leadPadDp.toPx() }
+
+    // Keep playhead in view during playback.
+    LaunchedEffect(playheadUs, isPlaying) {
+        if (isPlaying) {
+            val phX = (leadPx + (playheadUs / 1_000_000f) * zoomPxPerSec).roundToInt()
+            val target = (phX - 240).coerceAtLeast(0)
+            if (phX < hScroll.value || phX > hScroll.value + 520) {
+                hScroll.scrollTo(target)
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -85,20 +117,21 @@ fun TimelineCanvas(
             .background(MaterialTheme.colorScheme.surfaceContainerLowest)
             .pointerInput(zoomPxPerSec) {
                 detectTransformGestures { _, _, zoom, _ ->
-                    if (zoom != 1f) {
-                        onZoomChange(zoomPxPerSec * zoom)
-                    }
+                    if (zoom != 1f) onZoomChange(zoomPxPerSec * zoom)
                 }
             },
     ) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            // Fixed left track headers
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(vScroll),
+        ) {
+            // Fixed left track mute column (>=48dp wide)
             Column(
                 modifier = Modifier
-                    .width(44.dp)
-                    .fillMaxHeight()
+                    .width(48.dp)
                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .padding(top = 24.dp),
+                    .padding(top = 24.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 project.tracks.forEach { track ->
@@ -109,33 +142,35 @@ fun TimelineCanvas(
                         TrackKind.STICKER -> R.drawable.ic_effects
                         TrackKind.AUDIO -> if (track.muted) R.drawable.ic_mute else R.drawable.ic_audio
                     }
-                    val trackH = if (track.kind == TrackKind.MAIN_VIDEO) 56.dp else 36.dp
+                    val trackH = if (track.kind == TrackKind.MAIN_VIDEO) 58.dp else 48.dp
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(trackH)
-                            .clickable { onToggleMute(track.id) },
+                            .clickable {
+                                haptic(StudioHaptic.Tap)
+                                onToggleMute(track.id)
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             painter = painterResource(iconRes),
                             contentDescription = "${track.name} mute toggle",
                             tint = if (track.muted) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
             }
 
-            // Scrollable multi-track lanes + ruler
+            // Scrollable multi-track lanes + scrubbable ruler
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight()
-                    .horizontalScroll(scrollState)
+                    .horizontalScroll(hScroll)
+                    .padding(bottom = 8.dp)
                     .pointerInput(zoomPxPerSec) {
                         detectTapGestures { pos ->
-                            val leadPx = with(density) { leadPadDp.toPx() }
                             val sec = ((pos.x - leadPx).coerceAtLeast(0f)) / zoomPxPerSec
                             onSeek((sec * 1_000_000f).toLong())
                             onSelectClip(null)
@@ -145,22 +180,24 @@ fun TimelineCanvas(
                 Column(
                     modifier = Modifier
                         .width(contentWidthDp + leadPadDp * 2)
-                        .fillMaxHeight()
                         .padding(start = leadPadDp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    // Timecode ruler
+                    // Scrubbable timecode ruler
                     TimeRuler(
                         totalSec = totalDurSec.toInt(),
                         pxPerSec = zoomPxPerSec,
+                        onScrubToX = { xPx ->
+                            val sec = (xPx / zoomPxPerSec).coerceAtLeast(0f)
+                            onSeek((sec * 1_000_000f).toLong())
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(20.dp),
+                            .height(22.dp),
                     )
 
-                    // Tracks
                     project.tracks.forEach { track ->
-                        val laneHeight = if (track.kind == TrackKind.MAIN_VIDEO) 56.dp else 36.dp
+                        val laneHeight = if (track.kind == TrackKind.MAIN_VIDEO) 58.dp else 48.dp
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -171,12 +208,13 @@ fun TimelineCanvas(
                                     } else {
                                         Color.Transparent
                                     },
-                                    RoundedCornerShape(6.dp),
+                                    RoundedCornerShape(8.dp),
                                 ),
                         ) {
                             track.clips.forEach { clip ->
                                 val startPx = (clip.timelineStartUs / 1_000_000f) * zoomPxPerSec
-                                val widthPx = max(36f, (clip.durationUs / 1_000_000f) * zoomPxPerSec)
+                                val rawWidthPx = (clip.durationUs / 1_000_000f) * zoomPxPerSec
+                                val widthPx = max(24f, rawWidthPx)
                                 val widthDp = with(density) { widthPx.toDp() }
                                 val isSelected = clip.id == selectedClipId
                                 val isLossless = track.kind == TrackKind.MAIN_VIDEO && eligibleLosslessIds.contains(clip.id)
@@ -187,37 +225,58 @@ fun TimelineCanvas(
                                     selected = isSelected,
                                     isLossless = isLossless,
                                     waveform = waveforms[clip.id].orEmpty(),
-                                    onClick = { onSelectClip(clip.id) },
+                                    pxPerSec = zoomPxPerSec,
+                                    onClick = {
+                                        haptic(StudioHaptic.Tap)
+                                        onSelectClip(clip.id)
+                                    },
+                                    onTrimLeft = { deltaPx ->
+                                        val deltaUs = ((deltaPx / zoomPxPerSec) * 1_000_000f * clip.speed.constantRate).toLong()
+                                        onTrimClip(clip.id, clip.sourceInUs + deltaUs, clip.sourceOutUs)
+                                    },
+                                    onTrimRight = { deltaPx ->
+                                        val deltaUs = ((deltaPx / zoomPxPerSec) * 1_000_000f * clip.speed.constantRate).toLong()
+                                        onTrimClip(clip.id, clip.sourceInUs, clip.sourceOutUs + deltaUs)
+                                    },
+                                    onTrimEnd = {
+                                        haptic(StudioHaptic.Confirm)
+                                        onTrimFinished()
+                                    },
                                     modifier = Modifier
                                         .offset { IntOffset(startPx.roundToInt(), 0) }
                                         .width(widthDp)
                                         .fillMaxHeight(),
                                 )
 
-                                // Transition indicator chip at clip start for main video track
+                                // Transition button with generous hit box
                                 if (track.kind == TrackKind.MAIN_VIDEO && clip.timelineStartUs > 0) {
                                     val hasTr = clip.transitionIn.transitionType != TransitionType.NONE
                                     Box(
                                         modifier = Modifier
-                                            .offset { IntOffset((startPx - 10f).roundToInt(), 18) }
-                                            .size(20.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(
-                                                if (hasTr) studio.playhead else MaterialTheme.colorScheme.surfaceContainerHighest,
-                                            )
-                                            .border(1.dp, studio.hairline, RoundedCornerShape(4.dp))
+                                            .offset { IntOffset((startPx - 24f).roundToInt(), 5) }
+                                            .size(48.dp)
                                             .clickable {
+                                                haptic(StudioHaptic.Tap)
                                                 onSelectClip(clip.id)
                                                 onOpenTransition(clip.id)
                                             },
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_transition),
-                                            contentDescription = "Edit transition",
-                                            tint = if (hasTr) studio.onPlayhead else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(12.dp),
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (hasTr) studio.playhead else MaterialTheme.colorScheme.surfaceContainerHighest)
+                                                .border(1.dp, studio.hairline, RoundedCornerShape(6.dp)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_transition),
+                                                contentDescription = "Edit transition",
+                                                tint = if (hasTr) studio.onPlayhead else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(12.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -225,20 +284,20 @@ fun TimelineCanvas(
                     }
                 }
 
-                // Hairline razor playhead spanning all lanes
-                val playheadX = with(density) { leadPadDp.toPx() } + (playheadUs / 1_000_000f) * zoomPxPerSec
+                // Hairline Film Amber razor playhead spanning all lanes
+                val playheadX = leadPx + (playheadUs / 1_000_000f) * zoomPxPerSec
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(playheadX.roundToInt() - 1, 0) }
                         .width(2.dp)
-                        .fillMaxHeight()
+                        .height(290.dp)
                         .background(studio.playhead),
                 )
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(playheadX.roundToInt() - 5, 0) }
-                        .size(width = 10.dp, height = 8.dp)
-                        .clip(RoundedCornerShape(bottomStart = 3.dp, bottomEnd = 3.dp))
+                        .offset { IntOffset(playheadX.roundToInt() - 6, 0) }
+                        .size(width = 12.dp, height = 10.dp)
+                        .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp))
                         .background(studio.playhead),
                 )
             }
@@ -250,13 +309,21 @@ fun TimelineCanvas(
 private fun TimeRuler(
     totalSec: Int,
     pxPerSec: Float,
+    onScrubToX: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val majorColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-    val minorColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.2f)
+    val majorColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+    val minorColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.22f)
     val stepSec = if (pxPerSec >= 100f) 1 else if (pxPerSec >= 55f) 2 else 5
 
-    Box(modifier = modifier) {
+    Box(
+        modifier = modifier.pointerInput(pxPerSec) {
+            detectHorizontalDragGestures { change, _ ->
+                change.consume()
+                onScrubToX(change.position.x)
+            }
+        },
+    ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             for (s in 0..totalSec) {
                 val x = s * pxPerSec
@@ -289,37 +356,71 @@ private fun ClipBlock(
     selected: Boolean,
     isLossless: Boolean,
     waveform: List<Float>,
+    pxPerSec: Float,
     onClick: () -> Unit,
+    onTrimLeft: (Float) -> Unit,
+    onTrimRight: (Float) -> Unit,
+    onTrimEnd: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val studio = LocalStudioColors.current
     val baseBg = when (kind) {
         TrackKind.MAIN_VIDEO -> MaterialTheme.colorScheme.surfaceContainerHigh
-        TrackKind.OVERLAY -> Color(0xFF232833)
-        TrackKind.TEXT -> Color(0xFF2B251B)
-        TrackKind.STICKER -> Color(0xFF28202B)
-        TrackKind.AUDIO -> Color(0xFF162823)
+        TrackKind.OVERLAY -> Color(0xFF232B3A)
+        TrackKind.TEXT -> Color(0xFF332A1B)
+        TrackKind.STICKER -> Color(0xFF2E2233)
+        TrackKind.AUDIO -> Color(0xFF142B23)
     }
-    val borderColor = when {
-        selected -> studio.playhead
-        else -> studio.hairline
+
+    val isVisual = (kind == TrackKind.MAIN_VIDEO || kind == TrackKind.OVERLAY) && clip.sourcePath.isNotBlank()
+    var frames by remember(clip.id, clip.sourcePath) { mutableStateOf<List<Bitmap>>(emptyList()) }
+    LaunchedEffect(clip.id, clip.sourcePath) {
+        if (isVisual) {
+            frames = ThumbnailExtractor.getFilmstrip(
+                path = clip.sourcePath,
+                startUs = clip.sourceInUs,
+                endUs = clip.sourceOutUs,
+                count = ((clip.durationUs / 1_000_000f) * 0.9f).toInt().coerceIn(2, 8),
+            )
+        }
     }
 
     Box(
         modifier = modifier
             .padding(vertical = 2.dp, horizontal = 1.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(baseBg)
-            .border(width = if (selected) 2.dp else 1.dp, color = borderColor, shape = RoundedCornerShape(6.dp))
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) studio.playhead else studio.hairline,
+                shape = RoundedCornerShape(8.dp),
+            )
             .clickable(onClick = onClick),
     ) {
+        // Real video filmstrip thumbnails
+        if (frames.isNotEmpty()) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                frames.forEach { bmp ->
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                    )
+                }
+            }
+            // Subtle dark scrim so clip title & waveform remain legible over frames
+            Box(modifier = Modifier.fillMaxSize().background(Color(0x52000000)))
+        }
+
+        // Audio waveform + beat marker dots
         if (waveform.isNotEmpty() && (kind == TrackKind.AUDIO || kind == TrackKind.MAIN_VIDEO)) {
-            val waveColor = if (kind == TrackKind.AUDIO) studio.lossless.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+            val waveColor = if (kind == TrackKind.AUDIO) studio.lossless.copy(alpha = 0.8f) else Color.White.copy(alpha = 0.45f)
             val beatColor = studio.playhead
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val step = size.width / max(1, waveform.size)
                 val midY = if (kind == TrackKind.MAIN_VIDEO) size.height * 0.78f else size.height * 0.5f
-                val maxAmp = if (kind == TrackKind.MAIN_VIDEO) size.height * 0.16f else size.height * 0.38f
+                val maxAmp = if (kind == TrackKind.MAIN_VIDEO) size.height * 0.16f else size.height * 0.36f
                 waveform.forEachIndexed { i, peak ->
                     val x = i * step + step * 0.5f
                     val h = max(2f, peak * maxAmp)
@@ -331,36 +432,35 @@ private fun ClipBlock(
                         cap = StrokeCap.Round,
                     )
                 }
-                // Beat marker ticks
-                val dur = clip.durationUs.coerceAtLeast(1L).toFloat()
+                val rawSpan = clip.rawSpanUs.coerceAtLeast(1L).toFloat()
                 clip.audio.beatMarkersUs.forEach { beatUs ->
-                    val frac = ((beatUs - clip.sourceInUs).toFloat() / dur)
+                    val frac = ((beatUs - clip.sourceInUs).toFloat() / rawSpan)
                     if (frac in 0f..1f) {
-                        val bx = frac * size.width
-                        drawCircle(color = beatColor, radius = 2.dp.toPx(), center = Offset(bx, size.height - 4.dp.toPx()))
+                        drawCircle(color = beatColor, radius = 2.2.dp.toPx(), center = Offset(frac * size.width, size.height - 4.dp.toPx()))
                     }
                 }
             }
         }
 
-        // Top emerald rail indicating zero-reencode lossless eligibility on main track clips
+        // Top emerald lossless eligibility rail
         if (isLossless) {
-            Canvas(modifier = Modifier.fillMaxWidth().height(2.dp)) {
+            Canvas(modifier = Modifier.fillMaxWidth().height(3.dp)) {
                 drawRect(color = studio.lossless, size = Size(size.width, size.height))
             }
         }
 
+        // Label + speed chip
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = if (selected) 16.dp else 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
                 text = clip.sourceName.ifBlank { "Clip" },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = Color.White,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -374,15 +474,50 @@ private fun ClipBlock(
             }
         }
 
-        // Keyframe diamonds along bottom edge
+        // Keyframe diamonds
         if (clip.keyframes.isNotEmpty()) {
             val dur = clip.durationUs.coerceAtLeast(1L).toFloat()
             Canvas(modifier = Modifier.fillMaxSize()) {
                 clip.keyframes.forEach { kf ->
                     val x = (kf.timeUs / dur).coerceIn(0f, 1f) * size.width
-                    val y = size.height - 6.dp.toPx()
-                    drawCircle(color = studio.playhead, radius = 3.dp.toPx(), center = Offset(x, y))
+                    drawCircle(color = studio.playhead, radius = 3.dp.toPx(), center = Offset(x, size.height - 6.dp.toPx()))
                 }
+            }
+        }
+
+        // Draggable left/right trim handles when selected
+        if (selected && pxPerSec > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(14.dp)
+                    .fillMaxHeight()
+                    .background(studio.playhead, RoundedCornerShape(topStart = 7.dp, bottomStart = 7.dp))
+                    .pointerInput(clip.id) {
+                        detectHorizontalDragGestures(onDragEnd = onTrimEnd) { change, dragAmount ->
+                            change.consume()
+                            onTrimLeft(dragAmount)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(modifier = Modifier.width(2.dp).height(18.dp).background(studio.onPlayhead, RoundedCornerShape(1.dp)))
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(14.dp)
+                    .fillMaxHeight()
+                    .background(studio.playhead, RoundedCornerShape(topEnd = 7.dp, bottomEnd = 7.dp))
+                    .pointerInput(clip.id) {
+                        detectHorizontalDragGestures(onDragEnd = onTrimEnd) { change, dragAmount ->
+                            change.consume()
+                            onTrimRight(dragAmount)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(modifier = Modifier.width(2.dp).height(18.dp).background(studio.onPlayhead, RoundedCornerShape(1.dp)))
             }
         }
     }

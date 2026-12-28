@@ -64,14 +64,14 @@ void main() {
             break;
         }
         case 10: // WipeLeft
-            outCol = mix(a, b, smoothstep(ep - 0.02, ep + 0.02, 1.0 - uv.x));
+            outCol = mix(a, b, 1.0 - smoothstep(ep - 0.02, ep + 0.02, 1.0 - uv.x));
             break;
         case 11: // WipeRight
-            outCol = mix(a, b, smoothstep(ep - 0.02, ep + 0.02, uv.x));
+            outCol = mix(a, b, 1.0 - smoothstep(ep - 0.02, ep + 0.02, uv.x));
             break;
-        case 12: { // RadialBlur
+        case 12: { // RadialBlur / Iris reveal
             float d = distance(uv, vec2(0.5)) * 1.414;
-            outCol = mix(a, b, smoothstep(ep - 0.08, ep + 0.08, d));
+            outCol = mix(a, b, 1.0 - smoothstep(ep - 0.08, ep + 0.08, d));
             break;
         }
         case 13: { // GlitchCut

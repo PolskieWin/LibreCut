@@ -39,6 +39,7 @@ import org.librecut.nativecore.ProjectSummary
 import org.librecut.nativecore.SpeedConfig
 import org.librecut.nativecore.StickerConfig
 import org.librecut.nativecore.TextConfig
+import org.librecut.nativecore.ThemePrefs
 import org.librecut.nativecore.TrackKind
 import org.librecut.nativecore.Transform
 import org.librecut.nativecore.Transition
@@ -57,6 +58,7 @@ sealed interface ActiveSheet {
     data object Text : ActiveSheet
     data object Sticker : ActiveSheet
     data object Audio : ActiveSheet
+    data object Keyframe : ActiveSheet
     data object Canvas : ActiveSheet
     data object Export : ActiveSheet
     data object Settings : ActiveSheet
@@ -71,7 +73,9 @@ data class ExportUiState(
 )
 
 data class EditorUiState(
+    val isLoadingProjects: Boolean = true,
     val projects: List<ProjectSummary> = emptyList(),
+    val projectThumbs: Map<String, String> = emptyMap(),
     val activeProject: Project? = null,
     val selectedClipId: String? = null,
     val playheadUs: Long = 0L,
@@ -86,20 +90,25 @@ data class EditorUiState(
     val waveforms: Map<String, List<Float>> = emptyMap(),
     val activeSheet: ActiveSheet = ActiveSheet.None,
     val exportState: ExportUiState = ExportUiState(),
+    val themePrefs: ThemePrefs = ThemePrefs(),
     val message: String? = null,
     val isBusy: Boolean = false,
+    val nativeLoaded: Boolean = true,
 ) {
     val selectedClip: Clip?
         get() = activeProject?.tracks?.flatMap { it.clips }?.firstOrNull { it.id == selectedClipId }
 }
 
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
-    private val _state = MutableStateFlow(EditorUiState())
+    private val _state = MutableStateFlow(EditorUiState(nativeLoaded = NativeCore.isLoaded))
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
     private val undoStack = ArrayDeque<Project>()
     private val redoStack = ArrayDeque<Project>()
+    private var pendingUndoBaseline: Project? = null
     private var playbackJob: Job? = null
+    private var saveJob: Job? = null
+    private var analyzeJob: Job? = null
 
     init {
         refreshDiagnostics()
@@ -110,7 +119,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.Default) {
             val gpu = NativeCore.safeProbeGpu()
             val luts = NativeCore.safeListLuts()
-            _state.update { it.copy(gpuReport = gpu, builtinLuts = luts) }
+            _state.update { it.copy(gpuReport = gpu, builtinLuts = luts, nativeLoaded = NativeCore.isLoaded) }
         }
     }
 
@@ -124,21 +133,32 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 emptyList()
             }
-            _state.update { it.copy(projects = list) }
+            val thumbs = mutableMapOf<String, String>()
+            if (NativeCore.isLoaded) {
+                list.forEach { summary ->
+                    runCatching {
+                        val p = NativeCore.json.decodeFromString<Project>(NativeCore.loadProject(dir, summary.id))
+                        val firstPath = p.tracks.firstOrNull { it.kind == TrackKind.MAIN_VIDEO }?.clips?.firstOrNull()?.sourcePath
+                        if (!firstPath.isNullOrBlank()) thumbs[summary.id] = firstPath
+                    }
+                }
+            }
+            _state.update { it.copy(projects = list, projectThumbs = thumbs, isLoadingProjects = false) }
         }
     }
 
-    fun createProject(name: String = "Untitled cut", quickLossless: Boolean = false) {
+    fun createProject(name: String = "Untitled cut", saveImmediately: Boolean = true): Project {
         val now = System.currentTimeMillis()
         val id = "proj_${UUID.randomUUID().toString().take(8)}"
         val project = Project(
             id = id,
-            name = if (quickLossless) "Quick cut" else name,
+            name = name,
             createdAtMs = now,
             updatedAtMs = now,
         )
         undoStack.clear()
         redoStack.clear()
+        pendingUndoBaseline = null
         _state.update {
             it.copy(
                 activeProject = project,
@@ -150,23 +170,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 activeSheet = ActiveSheet.None,
             )
         }
-        persistProject(project)
-        updateLosslessReport(project)
+        if (saveImmediately) persistProjectDebounced(project)
+        updateLosslessReportDebounced(project)
+        return project
+    }
+
+    fun startQuickCutWithUri(uri: Uri) {
+        createProject(name = "Quick cut", saveImmediately = false)
+        importVideoUri(uri, asOverlay = false)
     }
 
     fun openProject(id: String) {
         val dir = SafMediaStore.projectsDir(getApplication()).absolutePath
         viewModelScope.launch(Dispatchers.IO) {
-            if (!NativeCore.isLoaded) return@launch
+            if (!NativeCore.isLoaded) {
+                _state.update { it.copy(message = "Native engine unavailable") }
+                return@launch
+            }
             val loaded = runCatching {
                 NativeCore.json.decodeFromString<Project>(NativeCore.loadProject(dir, id))
-            }.getOrNull() ?: return@launch
+            }.getOrNull()
+            if (loaded == null) {
+                _state.update { it.copy(message = "Failed to open project") }
+                return@launch
+            }
             undoStack.clear()
             redoStack.clear()
+            pendingUndoBaseline = null
             _state.update {
                 it.copy(
                     activeProject = loaded,
-                    selectedClipId = loaded.tracks.firstOrNull()?.clips?.firstOrNull()?.id,
+                    selectedClipId = loaded.tracks.firstOrNull { t -> t.kind == TrackKind.MAIN_VIDEO }?.clips?.firstOrNull()?.id,
                     playheadUs = 0L,
                     isPlaying = false,
                     canUndo = false,
@@ -174,7 +208,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     activeSheet = ActiveSheet.None,
                 )
             }
-            updateLosslessReport(loaded)
+            updateLosslessReportDebounced(loaded)
+        }
+    }
+
+    fun renameProject(id: String, newName: String) {
+        val trimmed = newName.trim().ifBlank { return }
+        val active = _state.value.activeProject
+        if (active?.id == id) {
+            mutateProject { it.copy(name = trimmed) }
+            return
+        }
+        val dir = SafMediaStore.projectsDir(getApplication()).absolutePath
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!NativeCore.isLoaded) return@launch
+            runCatching {
+                val p = NativeCore.json.decodeFromString<Project>(NativeCore.loadProject(dir, id))
+                val updated = p.copy(name = trimmed, updatedAtMs = System.currentTimeMillis())
+                NativeCore.saveProject(dir, NativeCore.json.encodeToString(updated))
+            }
+            refreshProjects()
         }
     }
 
@@ -187,15 +240,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeEditor() {
-        stopPlayback()
-        _state.value.activeProject?.let { persistProject(it) }
+        pausePlayback()
+        _state.value.activeProject?.let { p ->
+            saveProjectNow(p)
+        }
         _state.update { it.copy(activeProject = null, activeSheet = ActiveSheet.None, selectedClipId = null) }
         refreshProjects()
     }
 
     fun importVideoUri(uri: Uri, asOverlay: Boolean = false) {
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, message = "Importing media") }
+            _state.update { it.copy(isBusy = true, message = "Importing video") }
             val result = withContext(Dispatchers.IO) {
                 runCatching { SafMediaStore.importMedia(getApplication(), uri) }
             }
@@ -208,7 +263,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val kind = if (asOverlay) TrackKind.OVERLAY else TrackKind.MAIN_VIDEO
 
             mutateProject { proj ->
-                val targetTrack = proj.tracks.first { it.kind == kind }
+                val targetTrack = proj.tracks.firstOrNull { it.kind == kind } ?: return@mutateProject proj
                 val startUs = if (kind == TrackKind.MAIN_VIDEO) {
                     targetTrack.clips.sumOf { it.durationUs }
                 } else {
@@ -223,13 +278,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     sourceInUs = 0L,
                     sourceOutUs = media.durationUs,
                     sourceDurationUs = media.durationUs,
+                    sourceWidth = media.width,
+                    sourceHeight = media.height,
+                    rotationDeg = media.rotationDeg,
                 )
                 val updatedTracks = proj.tracks.map { t ->
                     if (t.kind == kind) t.copy(clips = t.clips + newClip) else t
                 }
-                repackMain(proj.copy(tracks = updatedTracks))
+                val base = if (kind == TrackKind.MAIN_VIDEO && targetTrack.clips.isEmpty()) {
+                    // Auto-match aspect ratio to first imported clip for intuitive preview framing.
+                    val ar = if (media.width > media.height) AspectRatio.LANDSCAPE_16_9 else AspectRatio.PORTRAIT_9_16
+                    proj.copy(tracks = updatedTracks, aspectRatio = ar)
+                } else {
+                    proj.copy(tracks = updatedTracks)
+                }
+                repackMain(base)
             }
-            _state.update { it.copy(isBusy = false, selectedClipId = clipId, message = null) }
+            _state.update { it.copy(isBusy = false, selectedClipId = clipId, playheadUs = 0L, message = null) }
 
             if (media.hasAudio) {
                 launch {
@@ -291,16 +356,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setZoom(pxPerSec: Float) {
-        _state.update { it.copy(timelineZoomPxPerSec = pxPerSec.coerceIn(24f, 240f)) }
-    }
-
-    fun toggleSnap() {
-        _state.update { it.copy(snapEnabled = !it.snapEnabled) }
+        _state.update { it.copy(timelineZoomPxPerSec = pxPerSec.coerceIn(28f, 240f)) }
     }
 
     fun togglePlayback() {
         if (_state.value.isPlaying) {
-            stopPlayback()
+            pausePlayback()
         } else {
             val dur = _state.value.activeProject?.totalDurationUs ?: 0L
             if (dur <= 0L) return
@@ -325,7 +386,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun stopPlayback() {
+    fun pausePlayback() {
         playbackJob?.cancel()
         playbackJob = null
         _state.update { it.copy(isPlaying = false) }
@@ -343,6 +404,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val rightId = "clip_${UUID.randomUUID().toString().take(8)}"
+        val oldWave = _state.value.waveforms[target.id]
         mutateProject { p ->
             val localTl = ph - target.timelineStartUs
             val srcDelta = (localTl.toDouble() * target.speed.constantRate.coerceIn(0.1f, 100f)).toLong()
@@ -369,7 +431,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             repackMain(p.copy(tracks = updated))
         }
+        // Slice waveform peaks proportionally so both halves remain visually accurate.
+        if (oldWave != null && oldWave.isNotEmpty() && target.durationUs > 0L) {
+            val frac = ((ph - target.timelineStartUs).toFloat() / target.durationUs.toFloat()).coerceIn(0.05f, 0.95f)
+            val splitIdx = (oldWave.size * frac).toInt().coerceIn(1, oldWave.size - 1)
+            val newMap = _state.value.waveforms.toMutableMap()
+            newMap[target.id] = oldWave.subList(0, splitIdx)
+            newMap[rightId] = oldWave.subList(splitIdx, oldWave.size)
+            _state.update { it.copy(waveforms = newMap) }
+        }
         _state.update { it.copy(selectedClipId = rightId) }
+    }
+
+    fun trimClip(clipId: String, newSourceInUs: Long, newSourceOutUs: Long) {
+        mutateClipPreview(clipId, repack = true) { c ->
+            val maxDur = c.sourceDurationUs.coerceAtLeast(100_000L)
+            val clampedIn = newSourceInUs.coerceIn(0L, maxDur - 100_000L)
+            val clampedOut = newSourceOutUs.coerceIn(clampedIn + 100_000L, maxDur)
+            c.copy(sourceInUs = clampedIn, sourceOutUs = clampedOut)
+        }
     }
 
     fun deleteSelectedClip() {
@@ -393,6 +473,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             repackMain(p.copy(tracks = updated))
+        }
+        _state.value.waveforms[clip.id]?.let { w ->
+            _state.update { it.copy(waveforms = it.waveforms + (newId to w)) }
         }
         _state.update { it.copy(selectedClipId = newId) }
     }
@@ -431,6 +514,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _state.update { it.copy(selectedClipId = frzId) }
     }
 
+    fun extractAudioFromSelected() {
+        val clip = _state.value.selectedClip ?: return
+        if (clip.sourcePath.isBlank()) return
+        val audId = "aud_${UUID.randomUUID().toString().take(8)}"
+        mutateProject { p ->
+            val extracted = clip.copy(
+                id = audId,
+                text = null,
+                sticker = null,
+                audio = clip.audio.copy(muted = false),
+            )
+            p.copy(tracks = p.tracks.map { t ->
+                when (t.kind) {
+                    TrackKind.AUDIO -> t.copy(clips = t.clips + extracted)
+                    else -> t.copy(clips = t.clips.map { c -> if (c.id == clip.id) c.copy(audio = c.audio.copy(muted = true)) else c })
+                }
+            })
+        }
+        _state.value.waveforms[clip.id]?.let { w ->
+            _state.update { it.copy(waveforms = it.waveforms + (audId to w)) }
+        }
+        _state.update { it.copy(message = "Audio extracted to Audio track") }
+    }
+
     fun addTextClip(cfg: TextConfig) {
         val id = "txt_${UUID.randomUUID().toString().take(8)}"
         mutateProject { p ->
@@ -446,6 +553,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             p.copy(tracks = p.tracks.map { t -> if (t.kind == TrackKind.TEXT) t.copy(clips = t.clips + clip) else t })
         }
         _state.update { it.copy(selectedClipId = id) }
+    }
+
+    fun updateTextClip(clipId: String, cfg: TextConfig) {
+        mutateClip(clipId) { it.copy(sourceName = cfg.text.take(24), text = cfg) }
     }
 
     fun addStickerClip(stickerId: String, label: String) {
@@ -512,46 +623,64 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
             c.copy(keyframes = (c.keyframes.filterNot { it.property == property && kotlin.math.abs(it.timeUs - local) < 25_000L } + kf).sortedBy { it.timeUs })
         }
+        _state.update { it.copy(message = "Keyframe added (${property.name.lowercase()})") }
+    }
+
+    fun deleteKeyframe(clipId: String, keyframeId: String) {
+        mutateClip(clipId) { c -> c.copy(keyframes = c.keyframes.filterNot { it.id == keyframeId }) }
     }
 
     fun updateSpeed(speed: SpeedConfig) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id, repack = true) { it.copy(speed = speed) }
+        mutateClipPreview(id, repack = true) { it.copy(speed = speed) }
     }
 
     fun updateColorGrading(grading: ColorGrading) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id) { it.copy(colorGrading = grading) }
+        mutateClipPreview(id) { it.copy(colorGrading = grading) }
     }
 
     fun updateEffect(effect: VideoEffect) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id) { it.copy(effect = effect) }
+        mutateClipPreview(id) { it.copy(effect = effect) }
     }
 
     fun updateTransition(transition: Transition) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id) { it.copy(transitionIn = transition) }
+        mutateClipPreview(id) { it.copy(transitionIn = transition) }
     }
 
     fun updateMask(mask: MaskConfig) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id) { it.copy(mask = mask) }
+        mutateClipPreview(id) { it.copy(mask = mask) }
     }
 
     fun updateChromaKey(ck: ChromaKeyConfig) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id) { it.copy(chromaKey = ck) }
+        mutateClipPreview(id) { it.copy(chromaKey = ck) }
     }
 
     fun updateAudio(audio: AudioConfig) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id) { it.copy(audio = audio) }
+        mutateClipPreview(id) { it.copy(audio = audio) }
     }
 
     fun updateTransform(transform: Transform) {
         val id = _state.value.selectedClipId ?: return
-        mutateClip(id) { it.copy(transform = transform) }
+        mutateClipPreview(id) { it.copy(transform = transform) }
+    }
+
+    fun commitUndoBatch() {
+        val base = pendingUndoBaseline ?: return
+        pendingUndoBaseline = null
+        if (undoStack.size >= 150) undoStack.removeFirst()
+        undoStack.addLast(base)
+        redoStack.clear()
+        _state.update { it.copy(canUndo = undoStack.isNotEmpty(), canRedo = false) }
+        _state.value.activeProject?.let {
+            persistProjectDebounced(it)
+            updateLosslessReportDebounced(it)
+        }
     }
 
     fun updateAspectRatio(ratio: AspectRatio) {
@@ -572,41 +701,78 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun updateThemePrefs(prefs: ThemePrefs) {
+        _state.update { it.copy(themePrefs = prefs) }
+    }
+
     fun undo() {
         val curr = _state.value.activeProject ?: return
+        pendingUndoBaseline = null
         val prev = undoStack.removeLastOrNull() ?: return
         redoStack.addLast(curr)
+        val validSelection = _state.value.selectedClipId?.takeIf { sel ->
+            prev.tracks.any { t -> t.clips.any { it.id == sel } }
+        }
         _state.update {
             it.copy(
                 activeProject = prev,
+                selectedClipId = validSelection,
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
             )
         }
-        persistProject(prev)
-        updateLosslessReport(prev)
+        persistProjectDebounced(prev)
+        updateLosslessReportDebounced(prev)
     }
 
     fun redo() {
         val curr = _state.value.activeProject ?: return
+        pendingUndoBaseline = null
         val next = redoStack.removeLastOrNull() ?: return
         undoStack.addLast(curr)
+        val validSelection = _state.value.selectedClipId?.takeIf { sel ->
+            next.tracks.any { t -> t.clips.any { it.id == sel } }
+        }
         _state.update {
             it.copy(
                 activeProject = next,
+                selectedClipId = validSelection,
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
             )
         }
-        persistProject(next)
-        updateLosslessReport(next)
+        persistProjectDebounced(next)
+        updateLosslessReportDebounced(next)
     }
 
     fun openSheet(sheet: ActiveSheet) {
+        val clipRequired = sheet in setOf(
+            ActiveSheet.Speed,
+            ActiveSheet.Adjust,
+            ActiveSheet.Filters,
+            ActiveSheet.Effects,
+            ActiveSheet.Transition,
+            ActiveSheet.Mask,
+            ActiveSheet.Chroma,
+            ActiveSheet.Keyframe,
+        )
+        if (clipRequired && _state.value.selectedClip == null) {
+            val proj = _state.value.activeProject
+            val fallbackClip = proj?.tracks?.firstOrNull { it.kind == TrackKind.MAIN_VIDEO }?.clips
+                ?.firstOrNull { _state.value.playheadUs in it.timelineStartUs..it.timelineEndUs }
+                ?: proj?.tracks?.firstOrNull { it.kind == TrackKind.MAIN_VIDEO }?.clips?.firstOrNull()
+            if (fallbackClip == null) {
+                _state.update { it.copy(message = "Import a video clip first") }
+                return
+            }
+            _state.update { it.copy(selectedClipId = fallbackClip.id, activeSheet = sheet) }
+            return
+        }
         _state.update { it.copy(activeSheet = sheet) }
     }
 
     fun dismissSheet() {
+        commitUndoBatch()
         _state.update { it.copy(activeSheet = ActiveSheet.None) }
     }
 
@@ -621,7 +787,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun runExport(options: ExportOptions) {
         val proj = _state.value.activeProject ?: return
         if (_state.value.exportState.running) return
-        stopPlayback()
+        pausePlayback()
         _state.update {
             it.copy(exportState = ExportUiState(running = true, progress = 0.05f, status = "Analyzing cuts"))
         }
@@ -654,6 +820,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** Live 60Hz preview mutation: batches undo history into one commit on gesture release/sheet close. */
+    private fun mutateClipPreview(clipId: String, repack: Boolean = false, transform: (Clip) -> Clip) {
+        val curr = _state.value.activeProject ?: return
+        if (pendingUndoBaseline == null) pendingUndoBaseline = curr
+        val updated = curr.tracks.map { t ->
+            t.copy(clips = t.clips.map { c -> if (c.id == clipId) transform(c) else c })
+        }
+        val next = (if (repack) repackMain(curr.copy(tracks = updated)) else curr.copy(tracks = updated))
+            .copy(updatedAtMs = System.currentTimeMillis())
+        _state.update { it.copy(activeProject = next) }
+        persistProjectDebounced(next)
+        updateLosslessReportDebounced(next)
+    }
+
     private fun mutateClipQuiet(clipId: String, transform: (Clip) -> Clip) {
         val curr = _state.value.activeProject ?: return
         val next = curr.copy(
@@ -662,11 +842,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             },
         )
         _state.update { it.copy(activeProject = next) }
-        persistProject(next)
+        persistProjectDebounced(next)
     }
 
     private fun mutateProject(transform: (Project) -> Project) {
         val curr = _state.value.activeProject ?: return
+        pendingUndoBaseline = null
         if (undoStack.size >= 150) undoStack.removeFirst()
         undoStack.addLast(curr)
         redoStack.clear()
@@ -678,8 +859,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canRedo = false,
             )
         }
-        persistProject(next)
-        updateLosslessReport(next)
+        persistProjectDebounced(next)
+        updateLosslessReportDebounced(next)
     }
 
     private fun repackMain(p: Project): Project = p.copy(
@@ -696,17 +877,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         },
     )
 
-    private fun persistProject(p: Project) {
-        val dir = SafMediaStore.projectsDir(getApplication()).absolutePath
-        viewModelScope.launch(Dispatchers.IO) {
-            if (NativeCore.isLoaded) {
-                NativeCore.saveProject(dir, NativeCore.json.encodeToString(p))
-            }
+    private fun persistProjectDebounced(p: Project) {
+        saveJob?.cancel()
+        saveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(350)
+            saveProjectNow(p)
         }
     }
 
-    private fun updateLosslessReport(p: Project) {
-        viewModelScope.launch(Dispatchers.Default) {
+    private fun saveProjectNow(p: Project) {
+        val dir = SafMediaStore.projectsDir(getApplication()).absolutePath
+        if (NativeCore.isLoaded) {
+            NativeCore.saveProject(dir, NativeCore.json.encodeToString(p))
+        }
+    }
+
+    private fun updateLosslessReportDebounced(p: Project) {
+        analyzeJob?.cancel()
+        analyzeJob = viewModelScope.launch(Dispatchers.Default) {
+            delay(180)
             val report = NativeCore.safeAnalyzeLossless(p)
             _state.update { it.copy(losslessReport = report) }
         }

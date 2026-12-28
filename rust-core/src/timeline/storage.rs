@@ -26,18 +26,28 @@ fn project_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{}.json", safe))
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub fn save_project_atomic<P: AsRef<Path>>(dir: P, project: &Project) -> io::Result<()> {
     let dir_ref = dir.as_ref();
     fs::create_dir_all(dir_ref)?;
     let target = project_path(dir_ref, &project.id);
-    let tmp = target.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     let data = serde_json::to_vec_pretty(project)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    {
+    let write_res = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(&data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     fs::rename(&tmp, &target)?;
     Ok(())
