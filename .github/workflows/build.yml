@@ -1,0 +1,144 @@
+name: Build, Test & Verify LibreCut
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  rust-and-shaders:
+    name: Rust Core Tests, SPIR-V Shaders & NDK Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust (host + arm64-v8a + x86_64 Android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Run Rust Core Unit Tests
+        working-directory: rust-core
+        run: cargo test --verbose
+
+      - name: Install Android NDK 27.2.12479018
+        run: |
+          yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> $GITHUB_ENV
+
+      - name: Compile Vulkan 1.1 GLSL 450 Shaders to SPIR-V
+        run: |
+          GLSLC="${ANDROID_NDK_HOME}/shader-tools/linux-x86_64/glslc"
+          mkdir -p app/src/main/assets/shaders/spirv
+          "$GLSLC" --target-env=vulkan1.1 shaders/vulkan/composite.comp -o app/src/main/assets/shaders/spirv/composite.comp.spv
+          "$GLSLC" --target-env=vulkan1.1 shaders/vulkan/transition.comp -o app/src/main/assets/shaders/spirv/transition.comp.spv
+          ls -lh app/src/main/assets/shaders/spirv/
+
+      - name: Install cargo-ndk & Build 16KB-Aligned Rust .so Libraries
+        run: |
+          cargo install cargo-ndk --locked
+          cd rust-core
+          cargo ndk -t arm64-v8a -t x86_64 -o ../app/src/main/jniLibs build --release
+          ls -lh ../app/src/main/jniLibs/*/liblibrecut_core.so
+
+      - name: Verify 16 KB ELF Page Alignment on Rust Libraries
+        run: |
+          for so in app/src/main/jniLibs/*/liblibrecut_core.so; do
+            echo "Checking ELF alignment for $so"
+            readelf -lW "$so" | grep LOAD
+            readelf -lW "$so" | awk '/^[[:space:]]*LOAD[[:space:]]/ { found=1; if ($NF != "0x4000" && $NF != "0x10000") bad=1 } END { exit (found && !bad) ? 0 : 1 }' || { echo "ERROR: $so is NOT 16KB aligned!"; exit 1; }
+          done
+
+      - name: Upload Native Core & SPIR-V Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-native-and-spirv
+          path: |
+            app/src/main/jniLibs
+            app/src/main/assets/shaders/spirv
+
+  android-build-and-verify:
+    name: Android Unit Tests & Release APK (<10 MB, Offline)
+    needs: rust-and-shaders
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Rust Native & SPIR-V Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-native-and-spirv
+          path: app/src/main
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK Platform 37.1 & Build-Tools 36
+        run: |
+          yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install \
+            "ndk;27.2.12479018" \
+            "platforms;android-37.1" \
+            "build-tools;36.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> $GITHUB_ENV
+
+      - name: Run Android JVM Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build Release APK (arm64-v8a)
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK Size (<= 10 MB), Zero INTERNET, & 16 KB ELF Alignment
+        run: |
+          AAPT2="${ANDROID_HOME}/build-tools/36.0.0/aapt2"
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          ls -lh "$APK"
+
+          BYTES=$(stat -c%s "$APK")
+          echo "Release APK size: $BYTES bytes"
+          if [ "$BYTES" -gt 10485760 ]; then
+            echo "ERROR: Release APK exceeds 10 MB ceiling ($BYTES bytes)"
+            exit 1
+          fi
+
+          if "$AAPT2" dump permissions "$APK" | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: Release APK must NOT declare android.permission.INTERNET!"
+            exit 1
+          fi
+
+          mkdir -p /tmp/librecut_apk_check
+          rm -f /tmp/librecut_apk_check/*.so
+          unzip -o -j "$APK" "lib/arm64-v8a/liblibrecut_core.so" -d /tmp/librecut_apk_check
+          test -f /tmp/librecut_apk_check/liblibrecut_core.so || { echo "ERROR: Missing liblibrecut_core.so in APK"; exit 1; }
+          readelf -lW /tmp/librecut_apk_check/liblibrecut_core.so | grep LOAD
+          readelf -lW /tmp/librecut_apk_check/liblibrecut_core.so | awk '/^[[:space:]]*LOAD[[:space:]]/ { found=1; if ($NF != "0x4000" && $NF != "0x10000") bad=1 } END { exit (found && !bad) ? 0 : 1 }' || { echo "ERROR: Packaged .so is NOT 16KB aligned!"; exit 1; }
+
+      - name: Collect Release APK
+        run: |
+          mkdir -p release-apk
+          cp app/build/outputs/apk/release/*.apk release-apk/LibreCut-arm64-release.apk
+          ls -lh release-apk/
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibreCut-arm64-release-apk
+          path: release-apk/LibreCut-arm64-release.apk
+
+      - name: Publish GitHub Release (on tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-apk/LibreCut-arm64-release.apk

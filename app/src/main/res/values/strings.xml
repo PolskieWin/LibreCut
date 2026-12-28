@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LibreCut</string>
+    <string name="export_channel_name">Export progress</string>
+    <string name="export_channel_desc">Shows progress while LibreCut exports video locally</string>
+</resources>

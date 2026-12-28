@@ -1,0 +1,26 @@
+# Rust build artifacts
+rust-core/target/
+target/
+
+# Gradle & Android build outputs
+.gradle/
+build/
+app/build/
+local.properties
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Generated native libraries & compiled shaders (built in CI or local NDK)
+app/src/main/jniLibs/
+app/src/main/assets/shaders/spirv/
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+*.swp
+*.log

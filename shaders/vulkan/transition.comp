@@ -1,0 +1,89 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba8) uniform readonly image2D fromImg;
+layout(binding = 1, rgba8) uniform readonly image2D toImg;
+layout(binding = 2, rgba8) uniform writeonly image2D dstImg;
+
+layout(push_constant) uniform TransitionParams {
+    int transitionType;
+    float progress;
+    float pad0;
+    float pad1;
+} t;
+
+vec4 sampleClamped(vec2 uv, ivec2 size, bool useTo) {
+    ivec2 c = clamp(ivec2(uv * vec2(size)), ivec2(0), size - ivec2(1));
+    return useTo ? imageLoad(toImg, c) : imageLoad(fromImg, c);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dstImg);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float p = clamp(t.progress, 0.0, 1.0);
+    float ep = p * p * (3.0 - 2.0 * p);
+    vec4 a = sampleClamped(uv, size, false);
+    vec4 b = sampleClamped(uv, size, true);
+    vec4 outCol = b;
+
+    switch (t.transitionType) {
+        case 1: // Dissolve
+            outCol = mix(a, b, ep);
+            break;
+        case 2: // FadeBlack
+            outCol = p < 0.5 ? mix(a, vec4(0.0, 0.0, 0.0, 1.0), p * 2.0) : mix(vec4(0.0, 0.0, 0.0, 1.0), b, (p - 0.5) * 2.0);
+            break;
+        case 3: // FadeWhite
+            outCol = p < 0.5 ? mix(a, vec4(1.0), p * 2.0) : mix(vec4(1.0), b, (p - 0.5) * 2.0);
+            break;
+        case 4: // SlideLeft
+            outCol = uv.x + ep < 1.0 ? sampleClamped(vec2(uv.x + ep, uv.y), size, false) : sampleClamped(vec2(uv.x + ep - 1.0, uv.y), size, true);
+            break;
+        case 5: // SlideRight
+            outCol = uv.x - ep >= 0.0 ? sampleClamped(vec2(uv.x - ep, uv.y), size, false) : sampleClamped(vec2(uv.x - ep + 1.0, uv.y), size, true);
+            break;
+        case 6: // SlideUp
+            outCol = uv.y + ep < 1.0 ? sampleClamped(vec2(uv.x, uv.y + ep), size, false) : sampleClamped(vec2(uv.x, uv.y + ep - 1.0), size, true);
+            break;
+        case 7: // SlideDown
+            outCol = uv.y - ep >= 0.0 ? sampleClamped(vec2(uv.x, uv.y - ep), size, false) : sampleClamped(vec2(uv.x, uv.y - ep + 1.0), size, true);
+            break;
+        case 8: { // ZoomIn
+            vec2 zA = (uv - 0.5) / (1.0 + ep * 0.8) + 0.5;
+            vec2 zB = (uv - 0.5) / (0.6 + ep * 0.4) + 0.5;
+            outCol = mix(sampleClamped(zA, size, false), sampleClamped(zB, size, true), ep);
+            break;
+        }
+        case 9: { // ZoomOut
+            vec2 zA = (uv - 0.5) / (1.0 - ep * 0.35) + 0.5;
+            vec2 zB = (uv - 0.5) / (1.4 - ep * 0.4) + 0.5;
+            outCol = mix(sampleClamped(zA, size, false), sampleClamped(zB, size, true), ep);
+            break;
+        }
+        case 10: // WipeLeft
+            outCol = mix(a, b, smoothstep(ep - 0.02, ep + 0.02, 1.0 - uv.x));
+            break;
+        case 11: // WipeRight
+            outCol = mix(a, b, smoothstep(ep - 0.02, ep + 0.02, uv.x));
+            break;
+        case 12: { // RadialBlur
+            float d = distance(uv, vec2(0.5)) * 1.414;
+            outCol = mix(a, b, smoothstep(ep - 0.08, ep + 0.08, d));
+            break;
+        }
+        case 13: { // GlitchCut
+            float band = floor(uv.y * 24.0);
+            float n = fract(sin(band * 91.7 + p * 43.1) * 43758.5);
+            outCol = n < p ? b : a;
+            break;
+        }
+        default:
+            outCol = mix(a, b, p);
+            break;
+    }
+
+    imageStore(dstImg, coord, outCol);
+}
